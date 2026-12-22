@@ -447,6 +447,86 @@ def export_terrain_data(obj, sf, index, stats, out_dir: Path) -> str | None:
             alpha_tex.append(nm)
             stats.setdefault("_textures", set()).add(("_terrain", nm))
     detail = d.get("m_DetailDatabase") or {}
+
+    # -- vegetation: grass/detail prototypes + painted placement (sparse
+    #    patches) + terrain trees (Unity stores trees inside the detail db).
+    def _proto_entry(p: dict) -> dict:
+        entry = {
+            "name": None,
+            "mesh": None,
+            "materials": [],
+            "texture": None,
+            "min_width": _f(p.get("minWidth"), 1.0),
+            "max_width": _f(p.get("maxWidth"), 1.0),
+            "min_height": _f(p.get("minHeight"), 1.0),
+            "max_height": _f(p.get("maxHeight"), 1.0),
+            "noise_spread": _f(p.get("noiseSpread")),
+            "bend_factor": _f(p.get("bendFactor")),
+            "lightmap_factor": _f(p.get("lightmapFactor"), 1.0),
+            "healthy_color": [_rgba(p.get("healthyColor"))[i] for i in range(4)],
+            "dry_color": [_rgba(p.get("dryColor"))[i] for i in range(4)],
+            "render_mode": int(p.get("renderMode") or 0),
+            "use_prototype_mesh": bool(p.get("usePrototypeMesh")),
+        }
+        # prototype GameObject -> mesh + renderer materials
+        pkey = index.resolve(sf, p.get("prototype"))
+        if pkey:
+            gsf, gobj = index._object(pkey)
+            if gobj is not None:
+                try:
+                    go = gobj.read_typetree()
+                    entry["name"] = go.get("m_Name")
+                    for comp in go.get("m_Component") or []:
+                        ckey = index.resolve(gsf, comp.get("component"))
+                        if not ckey:
+                            continue
+                        csf, cobj = index._object(ckey)
+                        if cobj is None:
+                            continue
+                        ct = cobj.type.name
+                        if ct == "MeshFilter":
+                            cd = cobj.read_typetree()
+                            mkey = index.resolve(csf, cd.get("m_Mesh"))
+                            entry["mesh"] = index.name_of(mkey)
+                        elif ct == "MeshRenderer":
+                            cd = cobj.read_typetree()
+                            mats = []
+                            for mp in cd.get("m_Materials") or []:
+                                matkey = index.resolve(csf, mp)
+                                if not matkey:
+                                    continue
+                                mn = index.name_of(matkey)
+                                if mn:
+                                    mats.append(mn)
+                                    stats.setdefault("_materials", set()).add(mn)
+                                    tex = index.texture_of_material(matkey)
+                                    if tex:
+                                        entry["texture"] = tex
+                                        stats.setdefault("_textures", set()).add(
+                                            ("terrain_detail", tex))
+                            entry["materials"] = mats
+                except Exception:
+                    pass
+            if entry["mesh"]:
+                stats.setdefault("_extra_meshes", set()).add(entry["mesh"])
+        return entry
+
+    detail_protos = [_proto_entry(p) for p in (detail.get("m_DetailPrototypes") or [])]
+
+    patch_count = int(detail.get("m_PatchCount") or 0)
+    patch_samples = int(detail.get("m_PatchSamples") or 0)
+    patch_entries = []
+    for i, pt in enumerate(detail.get("m_Patches") or []):
+        layers = list(pt.get("layerIndices") or [])
+        counts = list(pt.get("numberOfObjects") or [])
+        if layers or counts:
+            patch_entries.append({"index": i, "layers": layers, "counts": counts})
+
+    tree_protos = []
+    for t in detail.get("m_TreePrototypes") or []:
+        tkey = index.resolve(sf, t.get("prefab"))
+        tree_protos.append({"name": index.name_of(tkey) if tkey else None})
+
     payload = {
         "name": name,
         "size": [_f(scale.get("x")) * (w - 1), _f(scale.get("y")), _f(scale.get("z")) * (h - 1)],
@@ -463,7 +543,21 @@ def export_terrain_data(obj, sf, index, stats, out_dir: Path) -> str | None:
             "color_space": int(splatdb.get("m_ColorSpace", 1)),
         },
         "tree_instance_count": len(detail.get("m_TreeInstances") or []),
-        "detail_note": "grass/detail prototypes not exported; re-paint after import",
+        "tree_prototypes": tree_protos,
+        "detail": {
+            "prototypes": detail_protos,
+            "patches": {
+                "count": patch_count,
+                "samples": patch_samples,
+                "entries": patch_entries,
+            },
+            "waving": {
+                "amount": _f(detail.get("m_WavingGrassAmount")),
+                "speed": _f(detail.get("m_WavingGrassSpeed")),
+                "strength": _f(detail.get("m_WavingGrassStrength")),
+                "tint": [_rgba(detail.get("WavingGrassTint"))[i] for i in range(4)],
+            },
+        },
     }
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(_dump(payload))
@@ -1190,8 +1284,12 @@ def _rec_paths(data: dict) -> list[str]:
     return paths
 
 
-def _decode_clip(d: dict) -> dict:
-    """Decode one AnimationClip typetree into flat per-curve key lists."""
+def _decode_clip(d: dict, index: "BundleIndex | None" = None, sf=None) -> dict:
+    """Decode one AnimationClip typetree into flat per-curve key lists.
+
+    `index`/`sf` (optional) let type-114 bindings recover the target
+    MonoScript class name for diagnostics.
+    """
     mc = d.get("m_MuscleClip") or {}
     clip = mc.get("m_Clip") or {}
     if isinstance(clip, dict) and isinstance(clip.get("data"), dict):
@@ -1322,11 +1420,33 @@ def _decode_clip(d: dict) -> dict:
         elif tid == 95:
             rec["attr_index"] = int(b.get("attribute") or 0)  # numeric (muscle idx)
         else:
-            rec["attr_crc"] = int(b.get("attribute") or 0)
-            if tid == 1 and rec["attr_crc"] == _crc32("m_IsActive"):
+            crc = int(b.get("attribute") or 0)
+            rec["attr_crc"] = crc
+            top = (crc >> 24) & 0xFF
+            low = crc & 0xFFFFFF
+            channel = CHANNEL_TOPS.get(top)
+            low_name = KNOWN_LOW24.get(low)
+            if (channel and low_name
+                    and PROP_IS_COLOR.get(low_name)
+                    and (_crc32(low_name) & 0xFFFFFF) == low):
+                # Material color channel: Unity packs the channel into the top
+                # byte of crc32(name) — editor-side attribute string is
+                # "name.r/.g/.b/.a" (confirmed from Unity-authored .anim files).
+                rec["attr_name"] = f"{low_name}.{channel}"
+            elif tid == 1 and crc == _crc32("m_IsActive"):
                 rec["attr_name"] = "m_IsActive"
-            elif rec["attr_crc"] in KNOWN_PROP_NAMES:
-                rec["attr_name"] = KNOWN_PROP_NAMES[rec["attr_crc"]]
+            elif crc in KNOWN_PROP_NAMES:
+                rec["attr_name"] = KNOWN_PROP_NAMES[crc]
+            elif tid == 114:
+                # Rec Room script fields: names survive only in the IL2CPP
+                # global metadata; the MonoScript class names in the binding
+                # say which script they belonged to.
+                rec["attr_name"] = SCRIPT_FIELD_NAMES.get(crc, "")
+                if index is not None and sf is not None:
+                    skey = index.resolve(sf, b.get("script"))
+                    cls = index.scripts.get(skey) if skey else None
+                    if cls:
+                        rec["script_class"] = cls
         out_curves.append(rec)
     return out_curves
 
@@ -1334,6 +1454,37 @@ def _decode_clip(d: dict) -> dict:
 # Material/renderer property names collected from every shader in the bundle
 # (used to resolve non-Transform binding CRCs at export time).
 KNOWN_PROP_NAMES: dict[int, str] = {}
+# crc32(name) & 0x00FFFFFF -> name, and name -> ShaderPropertyType, for
+# decoding material color-channel bindings (top byte = channel code).
+KNOWN_LOW24: dict[int, str] = {}
+PROP_IS_COLOR: dict[str, bool] = {}
+# Material color-channel codes observed in this build (and Unity's editor):
+# top byte = 0x41 + 0x10 * channel index over (r, g, b, a).
+CHANNEL_TOPS = {0x41: "r", 0x51: "g", 0x61: "b", 0x71: "a"}
+# Script field-name hashes recovered from IL2CPP global-metadata.dat
+# (type-114 bindings store only the CRC of the field name).
+SCRIPT_FIELD_NAMES: dict[int, str] = {}
+
+
+def _collect_script_fields(meta_path: Path) -> None:
+    """Index every identifier in global-metadata.dat by CRC32.
+
+    MonoBehaviour field names are stripped from scene data in player builds,
+    but IL2CPP metadata keeps them — this resolves type-114 attribute CRCs
+    (e.g. Rec Room's face-script `mouthSprite`/`eyeSprite` curves).
+    """
+    if SCRIPT_FIELD_NAMES:
+        return
+    try:
+        data = meta_path.read_bytes()
+    except OSError as e:
+        print(f"script field metadata unavailable: {e}", file=sys.stderr)
+        return
+    for m in re.finditer(rb"[A-Za-z_][A-Za-z0-9_]{2,63}", data):
+        s = m.group().decode("ascii", "ignore")
+        SCRIPT_FIELD_NAMES.setdefault(_crc32(s), s)
+    print(f"indexed {len(SCRIPT_FIELD_NAMES)} script field name hashes "
+          f"from {meta_path}", file=sys.stderr)
 
 
 def _collect_shader_props(bundle):
@@ -1347,7 +1498,10 @@ def _collect_shader_props(bundle):
                 for p in pi.get("m_Props") or []:
                     nm = p.get("m_Name")
                     if nm:
-                        KNOWN_PROP_NAMES.setdefault(_crc32(nm), nm)
+                        crc = _crc32(nm)
+                        KNOWN_PROP_NAMES.setdefault(crc, nm)
+                        KNOWN_LOW24.setdefault(crc & 0xFFFFFF, nm)
+                        PROP_IS_COLOR[nm] = p.get("m_Type") == 0  # ShaderPropertyType.Color
             except Exception:
                 continue
 
@@ -1463,8 +1617,11 @@ def _resolve_paths(path_hash: int, suffix_map: dict, rel_index: dict) -> tuple[s
     return cands[0], cands
 
 
-def export_animations(bundle, index, anim_insts, suffix_map, out_dir: Path, stats: dict) -> dict:
+def export_animations(bundle, index, anim_insts, suffix_map, out_dir: Path, stats: dict,
+                      meta_path: Path | None = None) -> dict:
     """Write animations/clips/*.json and animations/controllers/*.json."""
+    if meta_path is not None:
+        _collect_script_fields(meta_path)
     clip_objs: dict[tuple, object] = {}
     ctrl_objs: list[tuple] = []
     for fname, sf in bundle.files.items():
@@ -1531,7 +1688,7 @@ def export_animations(bundle, index, anim_insts, suffix_map, out_dir: Path, stat
             skipped += 1
             continue
         try:
-            curves = _decode_clip(d)
+            curves = _decode_clip(d, index, bundle.files[fname])
         except Exception as e:
             print(f"clip {d.get('m_Name')!r} ({pid}) decode failed: {e}", file=sys.stderr)
             skipped += 1
@@ -1834,8 +1991,15 @@ def main() -> int:
         for i in range(len(segs)):
             suffix = "/".join(segs[i:])
             suffix_map[_crc32(suffix)].add(suffix)
+    # terrain grass/detail prototype meshes aren't referenced by scene
+    # renderers — include them in the mesh export as well
+    for m in stats.get("_extra_meshes") or ():
+        all_meshes.setdefault(m, 1)
+
     _collect_shader_props(bundle)
-    anim_stats = export_animations(bundle, index, anim_insts, suffix_map, args.out_dir, stats)
+    anim_stats = export_animations(
+        bundle, index, anim_insts, suffix_map, args.out_dir, stats,
+        args.bundle.parent / "Il2CppData" / "Metadata" / "global-metadata.dat")
 
     manifest = {
         "bundle": args.bundle.name,
@@ -1857,8 +2021,13 @@ def main() -> int:
             "light probe SH coefficients exported for reference; re-bake "
             "probes after import (positions are exported and re-applied)",
             "animation clips/controllers exported to animations/ — MonoBehaviour-"
-            "targeted clip curves (emote/menu-icon scripts) cannot be re-imported "
-            "without the original scripts and are logged by the importer",
+            "targeted clip curves keep their script class + field names (from "
+            "IL2CPP metadata) but cannot be re-imported without the original "
+            "scripts; the importer logs and skips them",
+            "zero-sized textures (runtime font atlases, e.g. 'Font Texture') "
+            "are exported as 1x1 white placeholders",
+            "terrain grass/detail prototypes, painted placement patches and "
+            "waving-grass settings are exported to terrains/*.json",
         ],
     }
     (args.out_dir / "manifest.json").write_text(_dump(manifest))
@@ -1887,6 +2056,7 @@ def main() -> int:
         for nm in sorted(all_meshes):
             hits = by_name.get(nm)
             if not hits:
+                print(f"mesh {nm!r} not found in bundle — skipped", file=sys.stderr)
                 continue
             try:
                 text = hits[0][1].read().export()
@@ -1894,6 +2064,7 @@ def main() -> int:
                 print(f"mesh {nm!r} failed: {e}", file=sys.stderr)
                 continue
             if not text or "\nv " not in text:
+                print(f"mesh {nm!r} has no vertex data — skipped", file=sys.stderr)
                 continue
             (out / f"{safe_name(nm)}.obj").write_text(fix_obj(text))
             n += 1
@@ -1917,17 +2088,46 @@ def main() -> int:
                         by_tname.setdefault(nm, []).append(obj)
         n = 0
         fails = []
+        placeholders = []
         for nm in sorted(used_texture_names):
             hits = by_tname.get(nm)
             if not hits:
                 continue
-            try:
-                img = hits[0].read().image
-                img.save(out / f"{safe_name(nm)}.png")
-                n += 1
-            except Exception as e:
-                fails.append(nm)
-                print(f"texture {nm!r} failed: {e}", file=sys.stderr)
+            done = False
+            last_err: Exception | None = None
+            for hit in hits:
+                try:
+                    td = hit.read_typetree()
+                    if int(td.get("m_Width") or 0) <= 0 or int(td.get("m_Height") or 0) <= 0:
+                        continue  # zero-sized placeholder (runtime font atlas)
+                    img = hit.read().image
+                    img.save(out / f"{safe_name(nm)}.png")
+                    n += 1
+                    done = True
+                    break
+                except Exception as e:
+                    last_err = e
+                    continue
+            if done:
+                continue
+            if last_err is None:
+                # No variant carries pixels (e.g. "Font Texture": dynamic font
+                # atlases are generated at runtime and ship empty). Write a
+                # 1x1 white stand-in so materials still import cleanly.
+                try:
+                    from PIL import Image
+                    Image.new("RGBA", (1, 1), (255, 255, 255, 255)).save(
+                        out / f"{safe_name(nm)}.png")
+                    placeholders.append(nm)
+                    n += 1
+                    continue
+                except Exception as e:
+                    last_err = e
+            fails.append(nm)
+            print(f"texture {nm!r} failed: {last_err}", file=sys.stderr)
+        if placeholders:
+            print(f"zero-sized textures replaced with 1x1 white placeholders: "
+                  f"{', '.join(placeholders[:6])}", file=sys.stderr)
         print(f"exported {n}/{len(used_texture_names)} textures -> {out}"
               + (f" (failed: {', '.join(fails[:6])})" if fails else ""),
               file=sys.stderr)

@@ -512,10 +512,44 @@ public static class RecRoomSceneBuilder
         public SplatEntry[] splats;
         public AlphamapCfg alphamap;
         public int tree_instance_count;
-        public string detail_note;
+        public TreeProto[] tree_prototypes;
+        public DetailPayload detail;
     }
     [Serializable] private class SplatEntry { public string texture; public string normal_map; public float[] tile_size; public float[] tile_offset; public float smoothness; }
     [Serializable] private class AlphamapCfg { public string[] textures; public int resolution = 512; public int base_map_resolution = 1024; public int color_space; }
+    [Serializable] private class TreeProto { public string name; }
+
+    // Grass/detail (TerrainData.m_DetailDatabase) sidecar: prototypes,
+    // sparse painted placement patches and waving-grass parameters.
+    [Serializable]
+    private class DetailPayload
+    {
+        public DetailProto[] prototypes;
+        public PatchPayload patches;
+        public WavingPayload waving;
+    }
+    [Serializable]
+    private class DetailProto
+    {
+        public string name;
+        public string mesh;
+        public string[] materials;
+        public string texture;
+        public float min_width = 1f;
+        public float max_width = 1f;
+        public float min_height = 1f;
+        public float max_height = 1f;
+        public float noise_spread;
+        public float bend_factor;
+        public float lightmap_factor = 1f;
+        public float[] healthy_color;
+        public float[] dry_color;
+        public int render_mode;
+        public bool use_prototype_mesh;
+    }
+    [Serializable] private class PatchPayload { public int count; public int samples; public PatchEntry[] entries; }
+    [Serializable] private class PatchEntry { public int index; public int[] layers; public int[] counts; }
+    [Serializable] private class WavingPayload { public float amount; public float speed; public float strength; public float[] tint; }
 
     [Serializable] private class UV1Payload { public int channel; public int count; public float[] uv; }
 
@@ -529,7 +563,8 @@ public static class RecRoomSceneBuilder
         public int type;            // 4=Transform, 1=GameObject, 23/137=renderer,
                                     // 95=Animator(muscle idx), 114=MonoBehaviour
         public int attr_index;      // Transform attr (1 pos, 2 rot, 3 scale, 4 euler) or muscle idx
-        public string attr_name;    // resolved property name (m_IsActive, _TintColor, ...)
+        public string attr_name;    // resolved property name (m_IsActive, _TintColor.r, mouthSprite, ...)
+        public string script_class; // type-114 only: originating MonoScript (from IL2CPP metadata)
         public long attr_crc;
         public long path_hash;      // CRC32 of the binding path (0 = root)
         public string path;         // resolved path relative to the Animator
@@ -1936,7 +1971,10 @@ public static class RecRoomSceneBuilder
                 return false;
 
             case 114: // MonoBehaviour script field — no script type to bind to
-                reason = "MonoBehaviour script curve (original scripts absent)";
+                reason = "MonoBehaviour script curve"
+                       + (string.IsNullOrEmpty(c.attr_name) ? "" : " " + c.attr_name)
+                       + (string.IsNullOrEmpty(c.script_class) ? "" : " (" + c.script_class + ")")
+                       + " — original scripts absent; see docs/SCRIPT_ABLATION.md";
                 return false;
 
             default:
@@ -2381,6 +2419,16 @@ public static class RecRoomSceneBuilder
             }
         }
 
+        // Grass/detail prototypes, painted placement and waving params.
+        try
+        {
+            ApplyDetail(td, tp, log);
+        }
+        catch (Exception e)
+        {
+            log.Append("  ! detail apply failed: ").AppendLine(e.Message);
+        }
+
         if (fresh)
         {
             string folder = "Assets/ImportedTerrain";
@@ -2399,6 +2447,160 @@ public static class RecRoomSceneBuilder
             }
         }
         return td;
+    }
+
+    /// <summary>
+    /// Apply terrain grass: detail prototypes (mesh-based Rec Room grass),
+    /// the sparse painted placement patches (count grids per patch) and the
+    /// waving-grass parameters from the terrains/*.json sidecar.
+    /// </summary>
+    private static void ApplyDetail(TerrainData td, TerrainPayload tp, System.Text.StringBuilder log)
+    {
+        DetailPayload det = tp.detail;
+        if (det == null) return;
+
+        if (det.waving != null)
+        {
+            td.wavingGrassAmount = det.waving.amount;
+            td.wavingGrassSpeed = det.waving.speed;
+            td.wavingGrassStrength = det.waving.strength;
+            if (det.waving.tint != null && det.waving.tint.Length >= 4)
+            {
+                td.wavingGrassTint = new Color(det.waving.tint[0], det.waving.tint[1],
+                                               det.waving.tint[2], det.waving.tint[3]);
+            }
+        }
+
+        if (det.prototypes == null || det.prototypes.Length == 0) return;
+
+        var dps = new DetailPrototype[det.prototypes.Length];
+        for (int i = 0; i < det.prototypes.Length; i++)
+        {
+            DetailProto p = det.prototypes[i];
+            var dp = new DetailPrototype();
+            GameObject protoGo = EnsurePrototypePrefab(p, log);
+            if (protoGo != null) dp.prototype = protoGo;
+            dp.minWidth = p.min_width;
+            dp.maxWidth = p.max_width;
+            dp.minHeight = p.min_height;
+            dp.maxHeight = p.max_height;
+            dp.noiseSpread = p.noise_spread;
+            dp.bendFactor = p.bend_factor;
+            dp.lightmapFactor = p.lightmap_factor;
+            if (p.healthy_color != null && p.healthy_color.Length >= 4)
+                dp.healthyColor = new Color(p.healthy_color[0], p.healthy_color[1],
+                                            p.healthy_color[2], p.healthy_color[3]);
+            if (p.dry_color != null && p.dry_color.Length >= 4)
+                dp.dryColor = new Color(p.dry_color[0], p.dry_color[1],
+                                        p.dry_color[2], p.dry_color[3]);
+            dp.renderMode = (DetailRenderMode)p.render_mode;
+            dp.usePrototypeMesh = p.use_prototype_mesh;
+            dps[i] = dp;
+        }
+        td.detailPrototypes = dps;
+
+        PatchPayload pp = det.patches;
+        if (pp == null || pp.entries == null || pp.entries.Length == 0) return;
+        if (pp.count <= 0 || pp.samples <= 0) return;
+        try
+        {
+            int pc = pp.count, ps = pp.samples;
+            int res = pc * ps;
+            int nLayers = det.prototypes.Length;
+            int per = ps * ps;
+            var grids = new int[nLayers][,];
+            for (int l = 0; l < nLayers; l++) grids[l] = new int[res, res];
+
+            foreach (PatchEntry e in pp.entries)
+            {
+                if (e.counts == null || e.layers == null || e.counts.Length == 0) continue;
+                int px = e.index % pc;
+                int py = e.index / pc;
+                for (int s = 0; s < e.counts.Length; s++)
+                {
+                    int ordinal = s / per;                 // block index within the patch
+                    if (ordinal >= e.layers.Length) continue;
+                    int layerId = e.layers[ordinal];       // actual detail layer id
+                    if (layerId < 0 || layerId >= nLayers) continue;
+                    int j = s % per;
+                    int x = px * ps + (j % ps);
+                    int y = py * ps + (j / ps);
+                    if (x < res && y < res) grids[layerId][y, x] = e.counts[s];
+                }
+            }
+
+            td.detailResolution = res;
+            td.detailResolutionPerPatch = ps;
+            for (int l = 0; l < nLayers; l++)
+            {
+                bool any = false;
+                int[,] g = grids[l];
+                for (int y = 0; y < res && !any; y++)
+                    for (int x = 0; x < res; x++)
+                        if (g[y, x] != 0) { any = true; break; }
+                if (any) td.SetDetailLayer(0, 0, l, g);
+            }
+        }
+        catch (Exception e)
+        {
+            log.Append("  ! detail layers failed: ").AppendLine(e.Message);
+        }
+    }
+
+    /// <summary>
+    /// Create (once) a prefab asset for a mesh-based detail prototype from the
+    /// exported grass meshes under Assets/ImportedMeshes.
+    /// </summary>
+    private static GameObject EnsurePrototypePrefab(DetailProto p, System.Text.StringBuilder log)
+    {
+        if (string.IsNullOrEmpty(p.mesh)) return null;
+        BuildCaches();
+        string folder = "Assets/ImportedTerrain/Prototypes";
+        if (!AssetDatabase.IsValidFolder(folder))
+        {
+            AssetDatabase.CreateFolder("Assets/ImportedTerrain", "Prototypes");
+        }
+        string goName = string.IsNullOrEmpty(p.name) ? p.mesh : p.name;
+        string path = folder + "/" + Sanitize(goName) + ".prefab";
+        GameObject existing = AssetDatabase.LoadAssetAtPath<GameObject>(path);
+        if (existing != null) return existing;
+
+        Mesh mesh = FindMesh(p.mesh);
+        if (mesh == null)
+        {
+            log.Append("  ! detail prototype mesh missing: ").AppendLine(p.mesh);
+            return null;
+        }
+
+        GameObject go = new GameObject(goName);
+        go.AddComponent<MeshFilter>().sharedMesh = mesh;
+        MeshRenderer r = go.AddComponent<MeshRenderer>();
+        var me = new MatEntry
+        {
+            material = (p.materials != null && p.materials.Length > 0) ? p.materials[0] : null,
+            texture = p.texture
+        };
+        Material mat = FindMaterial(me);
+        if (mat != null)
+        {
+            if (string.IsNullOrEmpty(AssetDatabase.GetAssetPath(mat)))
+            {
+                string mp = folder + "/" + Sanitize(mat.name) + ".mat";
+                if (AssetDatabase.LoadAssetAtPath<Material>(mp) == null)
+                {
+                    AssetDatabase.CreateAsset(mat, mp);
+                }
+                else
+                {
+                    mat = AssetDatabase.LoadAssetAtPath<Material>(mp);
+                }
+            }
+            r.sharedMaterial = mat;
+        }
+
+        GameObject prefab = PrefabUtility.SaveAsPrefabAsset(go, path);
+        UnityEngine.Object.DestroyImmediate(go);
+        return prefab != null ? prefab : AssetDatabase.LoadAssetAtPath<GameObject>(path);
     }
 
     /// <summary>Load a texture with isReadable enabled (needed for alphamaps).</summary>

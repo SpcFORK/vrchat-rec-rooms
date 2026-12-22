@@ -47,6 +47,9 @@ Full details, per-room gameplay systems, era dating and cut content:
 | `tools/` | reassembly instructions + `extract_unityweb.py` + `export_bundle.py` (tested; see `tools/README.md`) |
 | `docs/RESEARCH.md` | what the build is, room-by-room |
 | `docs/PLAN.md` | how those rooms become VRChat worlds (phases, mapping, budgets, legal track) |
+| `docs/UDON_VS_MONO.md` | runtime ablation: Udon vs Mono vs IL2CPP (sources, feature matrices) |
+| `docs/SCRIPT_ABLATION.md` | per-script verdicts for all 231 scene scripts: survives / SDK equivalent / Udon port / drop |
+| `export-snapshot/` | full `tools/export_bundle.py` output as chunked `tar.xz` parts (survives workspace resets — unpack per its README) |
 | `vrchat-world/` | UdonSharp gameplay scripts + Unity `SceneBuilder` editor tool + setup guide |
 
 ## Quick start

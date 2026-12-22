@@ -45,11 +45,11 @@ own `UnityLoader.js` (`processDataJob`).
 | output | contents |
 |---|---|
 | `scenes/levelNN.json` | full hierarchy per scene: transforms (+ RectTransform layout), mesh/material/texture refs, colliders (incl. **duplicate** colliders as `extra_*` arrays), lights (with **bake mode**), text, rigidbodies, cameras, the extended component set (LODGroup, Animator, SkinnedMeshRenderer bones, ReflectionProbe, WindZone, ParticleSystem(+Renderer), TrailRenderer, Cloth, Terrain, ConfigurableJoint, NavMeshObstacle, AudioLowPassFilter, OcclusionArea, Canvas, LightProbeGroup), resolved gameplay script class names, **plus a `settings` block** (RenderSettings / LightmapSettings / NavMesh) |
-| `terrains/<name>.json` | per-TerrainData: size, 513² heightmap (base64 uint16), splat layers, alphamap texture refs |
+| `terrains/<name>.json` | per-TerrainData: size, 513² heightmap (base64 uint16), splat layers, alphamap texture refs, **grass/detail prototypes + painted placement patches + waving-grass params** (`detail` block), terrain tree prototypes/instances |
 | `manifest.json` | room inventory (level → player-facing name), per-scene lightmap/probe counts, **player color space**, export notes |
-| `meshes/*.obj` | OBJ per referenced mesh (Unity left-handed → OBJ: Z mirrored) |
+| `meshes/*.obj` | OBJ per referenced mesh (Unity left-handed → OBJ: Z mirrored) — 865/866: the one skip (`BoxCollideGuide.112`) carries no vertex data; terrain grass prototypes (`Grass01`, `GrassClump.Baked`) are included |
 | `meshes/*.uv1.json` | **lightmap UV channel (UV1) sidecar** per mesh that has one — lets Unity re-apply baked lightmaps without re-baking |
-| `textures/*.png` | scene material textures **+ lightmaps + terrain splats/alphamaps + skybox textures + reflection-probe cubemaps** (169/170; Cubemaps best-effort) |
+| `textures/*.png` | scene material textures **+ lightmaps + terrain splats/alphamaps + skybox textures + reflection-probe cubemaps** (171/171; Cubemaps best-effort). Zero-sized runtime atlases (`Font Texture`) are written as 1×1 white placeholders so materials import cleanly |
 | `audio/*.wav` | clips referenced by scene `AudioSource`s (best effort) |
 | `animations/clips/*.json` | every `AnimationClip`: decoded curve keys (`[time, value, inTangent, outTangent]` quadruplets) with resolved binding paths (CRC32 → path, resolved against scene **and prefab** hierarchies) — 63 clips / 2,057 curves |
 | `animations/controllers/*.json` | every `AnimatorController` in runtime form: parameters (+defaults), layers, state machines, states, transitions + conditions, blend-tree node graphs, clip tables — 16 controllers |
@@ -133,7 +133,12 @@ Unity's `JsonUtility` cannot parse dictionaries or jagged arrays.
     { "type": 4,               // 4=Transform, 1=GameObject, 23/137=renderer,
                                // 95=Animator(muscle index), 114=MonoBehaviour
       "attr_index": 4,         // Transform: 1 pos, 2 rot(quat), 3 scale, 4 euler
-      "attr_name": "",         // resolved property name for non-Transform targets
+      "attr_name": "",         // resolved property name for non-Transform targets:
+                               //   "m_IsActive", "_TintColor.r/.g/.b/.a" (material
+                               //   color channels — Unity packs the channel into the
+                               //   top byte of crc32(name)), "mouthSprite"… (script
+                               //   fields from IL2CPP metadata)
+      "script_class": "",      // type-114 only: originating MonoScript class
       "attr_crc": 0,
       "path_hash": 718797587,  // CRC32 of the binding path (0 = animator root)
       "path": "Door",          // resolved path relative to the Animator (null = unresolved)
@@ -199,23 +204,44 @@ This is the hand-off format consumed by `vrchat-world/Assets/RecRoomRecreation/E
 * **Light probe SH coefficients** are exported for reference, but Unity has no
   public API to inject baked probe data — probe *positions* are re-applied and
   you run Generate Lighting once after import.
-* One texture (`Font Texture`) fails to export: its stream-data dependency
-  confuses UnityPy's file loader. 169/170 otherwise export.
+* Zero-sized textures (the six `Font Texture` objects are runtime font-atlas
+  placeholders with no pixel data in the build) are exported as **1×1 white
+  placeholders** — materials referencing them import without missing textures.
+  Textures: 171/171.
 * Default Unity primitives (Cube/Quad/…) live in the player executable, not the
   bundle; they are recognised by their stable path IDs and named for the
   SceneBuilder, which substitutes Unity primitives.
 * Static-batched meshes appear as `Combined Mesh (root_ scene)_N` — these bake
   many props into one mesh; the SceneBuilder imports them as-is.
-* Terrain grass/detail prototypes and tree instances are not exported
-  (`detail_note` in the terrain JSON) — re-paint after import.
+* Terrain **grass** is fully exported: the `detail` block in each terrain JSON
+  carries prototypes (mesh + material + texture + size/color parameters),
+  the sparse painted placement (`patches`: patch grid index → per-cell object
+  counts per layer) and waving-grass parameters. The SceneBuilder rebuilds
+  them as `DetailPrototype`s (grass meshes → prefabs under
+  `Assets/ImportedTerrain/Prototypes/`) + `SetDetailLayer` grids. Patch sample
+  order inside a patch is assumed row-major (`x = i % samples`,
+  `y = i / samples`); terrain trees are empty in this build (all Rec Room
+  "trees" are regular scene objects, already exported as meshes).
 * The source build is **Linear** color space (`manifest.color_space = 1`),
   matching VRChat's default project settings.
-* **Script-targeted animation curves** (24 curves on emote/menu-icon pulses)
-  bind CRC32s of fields on original MonoBehaviours — the scripts only exist in
-  the IL2CPP binary, so these export for reference but the importer skips them.
-* **Three glow material properties** (9 curves) CRC-match no shader/material
-  property name recoverable from the build; they export as raw `attr_crc`s and
-  the importer skips them (logged). `_TintColor` and `m_IsActive` resolve fine.
+* **Script-targeted animation curves** (24 curves across the face emotes) bind
+  CRC32s of fields on original MonoBehaviours. The names are recovered from
+  IL2CPP `global-metadata.dat` — they are `mouthSprite`/`eyeSprite` on
+  `PlayerFacialAnimator` — but the scripts themselves don't exist in Unity, so
+  the importer logs each curve (with field + class) and skips it;
+  `docs/SCRIPT_ABLATION.md` classifies what to do with them in VRChat (Udon
+  port vs drop).
+* **Material color channels** (the old "glow trio" — 9 curves) resolve to
+  `_TintColor.r/.g/.b/.a`: Unity packs the channel into the top byte of the
+  attribute CRC (`0x41/0x51/0x61/0x71` ↔ r/g/b/a over `crc32(name) &
+  0x00FFFFFF`), which is why plain CRC lookups missed them. The importer binds
+  them as `EditorCurveBinding.FloatCurve(path, typeof(Material), "_TintColor.r")`
+  — the same string form Unity writes into `.anim` assets.
+* **uGUI components are not exported yet**: `UnityEngine.UI.Image/Text/Button/
+  Slider/…` (≈1,500 instances) ship without type trees, so only their class
+  names reach the scene JSON; `Canvas`/`RectTransform`/`CanvasRenderer` layout
+  *is* exported. Rebuilding the UI (world-space canvas + uGUI) is the next
+  pipeline increment — see `docs/SCRIPT_ABLATION.md`.
 * **Numeric Animator bindings** (42 curves on hand/camera clips) are exported
   as raw indices and re-imported as humanoid muscle indices
   (`HumanTrait.MuscleName[i]`); curves whose paths don't exist under the
