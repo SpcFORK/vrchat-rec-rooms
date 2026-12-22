@@ -13,16 +13,17 @@ using VRC.Udon.Common.Interfaces;
 /// Course data is the tee+basket per hole; strokes are synced as
 /// "playerId:strokes,..." and the current hole as a synced index.
 /// </summary>
+// UdonSharp rejects nested type declarations, so Hole lives at namespace scope.
+[System.Serializable]
+public class Hole
+{
+    public Transform tee;
+    public DiscGolfBasket basket;
+    public int par = 3;
+}
+
 public class DiscGolfCourse : UdonSharpBehaviour
 {
-    [System.Serializable]
-    public class Hole
-    {
-        public Transform tee;
-        public DiscGolfBasket basket;
-        public int par = 3;
-    }
-
     [Header("Wiring")]
     public ActivityScoreboard scoreboard;
     public Hole[] holes;

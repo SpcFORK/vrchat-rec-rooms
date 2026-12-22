@@ -74,6 +74,12 @@ of a full re-bake from scratch.
   [VRC Scene Descriptor](https://creators.vrchat.com/worlds/components/vrc_scenedescriptor/),
   [UdonSharp](https://creators.vrchat.com/worlds/udon/udonsharp/) (Awake note),
   [first world](https://creators.vrchat.com/worlds/creating-your-first-world/).
+* **Runtime ablation**: [`docs/UDON_VS_MONO.md`](UDON_VS_MONO.md) — Udon vs Mono
+  broken down feature-by-feature from online sources: which runtime executes which
+  file in this repo (23 gameplay scripts → Udon VM, SceneBuilder → Editor Mono,
+  source game → IL2CPP), the full UdonSharp supported/unsupported table checked
+  against SDK 3.10.x, audit results of our scripts against those limits, and
+  version-pinned gotchas (enum comparisons, named args, no exceptions).
 
 ## 2. Target architecture
 

@@ -156,8 +156,8 @@ public class PaintballCTF : UdonSharpBehaviour
         if (targetId == 0 || shooterId == 0) return;
         if (IsOut(targetId)) return;
 
-        int shooterTeam = scoreboard.GetTeamOf(shooterId);
-        int targetTeam = scoreboard.GetTeamOf(targetId);
+        int shooterTeam = scoreboard.GetTeamOfId(shooterId);
+        int targetTeam = scoreboard.GetTeamOfId(targetId);
         if (shooterTeam == 0 || targetTeam == 0 || shooterTeam == targetTeam) return;
 
         MarkOut(targetId);

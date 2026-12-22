@@ -101,7 +101,7 @@ public class ActivityScoreboard : UdonSharpBehaviour
         if (phase == PHASE_RUNNING) return;
         VRCPlayerApi local = Networking.LocalPlayer;
         if (local == null || !Utilities.IsValid(local)) return;
-        if (GetTeamOf(local.playerId) != 0) return;
+        if (GetTeamOfId(local.playerId) != 0) return;
         TakeOwnership();
         int team = CountTeam(1) <= CountTeam(2) ? 1 : 2;
         SetTeam(local.playerId, team);
@@ -113,7 +113,7 @@ public class ActivityScoreboard : UdonSharpBehaviour
         if (phase == PHASE_RUNNING) return;
         VRCPlayerApi local = Networking.LocalPlayer;
         if (local == null || !Utilities.IsValid(local)) return;
-        int team = GetTeamOf(local.playerId);
+        int team = GetTeamOfId(local.playerId);
         if (team == 0) return;
         TakeOwnership();
         SetTeam(local.playerId, team == 1 ? 2 : 1);
@@ -191,18 +191,18 @@ public class ActivityScoreboard : UdonSharpBehaviour
     public int GetTeamOf(VRCPlayerApi player)
     {
         if (player == null || !Utilities.IsValid(player)) return 0;
-        return GetTeamOf(player.playerId);
+        return GetTeamOfId(player.playerId);
     }
 
     public int GetLocalTeam()
     {
         VRCPlayerApi local = Networking.LocalPlayer;
         if (local == null || !Utilities.IsValid(local)) return 0;
-        return GetTeamOf(local.playerId);
+        return GetTeamOfId(local.playerId);
     }
 
     /// <summary>1 or 2 for a playerId, 0 when not joined.</summary>
-    public int GetTeamOf(int playerId)
+    public int GetTeamOfId(int playerId)
     {
         if (teamData == null || teamData.Length == 0) return 0;
         int i = 0;
