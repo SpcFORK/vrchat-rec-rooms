@@ -189,6 +189,20 @@ creates `Assets/RecRoomRecreation/Animations/{Clips,Controllers}` — run it
 
 This is the hand-off format consumed by `vrchat-world/Assets/RecRoomRecreation/Editor/SceneBuilder.cs`.
 
+## 4. Persisting the export (workspace resets)
+
+`work/` (the extracted bundle, the export, `.venv/`) is **gitignored and does
+not survive workspace resets**. The canonical export therefore lives in git as
+chunked archive parts under **`export-snapshot/`** (two `tar.xz` parts ≤ 60 MB
+each — GitHub hard-limits files at 100 MB), with SHA-256 in
+`export-snapshot/SHA256SUMS` and unpack/regeneration commands in
+`export-snapshot/README.md`. After a reset: unpack the snapshot instead of
+re-running the pipeline, or reassemble the bundle from `bins/` (§1–2) and
+re-export (§3).
+
+To refresh the snapshot after changing the exporter, regenerate and re-split
+per the commands in `export-snapshot/README.md`, then commit the parts.
+
 ## Notes & known limitations
 
 * Engine classes ship with type trees; **MonoBehaviours don't** (user scripts),
