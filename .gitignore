@@ -1,0 +1,17 @@
+# Reassembled/extracted game data and Python env (regenerate with tools/)
+work/
+export/
+.venv/
+__pycache__/
+*.pyc
+
+# Unity generated (if the vrchat-world project is opened in place)
+vrchat-world/[Ll]ibrary/
+vrchat-world/[Tt]emp/
+vrchat-world/[Oo]bj/
+vrchat-world/[Bb]uild/
+vrchat-world/[Bb]uilds/
+vrchat-world/[Ll]ogs/
+vrchat-world/[Uu]serSettings/
+vrchat-world/Assets/ImportedMeshes/
+vrchat-world/Assets/ImportedTextures/
