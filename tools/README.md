@@ -51,6 +51,8 @@ own `UnityLoader.js` (`processDataJob`).
 | `meshes/*.uv1.json` | **lightmap UV channel (UV1) sidecar** per mesh that has one — lets Unity re-apply baked lightmaps without re-baking |
 | `textures/*.png` | scene material textures **+ lightmaps + terrain splats/alphamaps + skybox textures + reflection-probe cubemaps** (169/170; Cubemaps best-effort) |
 | `audio/*.wav` | clips referenced by scene `AudioSource`s (best effort) |
+| `animations/clips/*.json` | every `AnimationClip`: decoded curve keys (`[time, value, inTangent, outTangent]` quadruplets) with resolved binding paths (CRC32 → path, resolved against scene **and prefab** hierarchies) — 63 clips / 2,057 curves |
+| `animations/controllers/*.json` | every `AnimatorController` in runtime form: parameters (+defaults), layers, state machines, states, transitions + conditions, blend-tree node graphs, clip tables — 16 controllers |
 
 A full export of all 21 scenes takes ~1 minute and produces ≈630 MB.
 
@@ -116,6 +118,70 @@ A full export of all 21 scenes takes ~1 minute and produces ≈630 MB.
 Key/value pairs are exported as **lists of structs, never JSON objects** —
 Unity's `JsonUtility` cannot parse dictionaries or jagged arrays.
 
+### Animation JSON schema
+
+`animations/clips/<name>_<path_id>.json` — decoded from the player build's
+`m_MuscleClip` streams (streamed keyframes + dense samples + constants) and
+`m_ClipBindingConstant` bindings:
+
+```jsonc
+{
+  "path_id": 43, "file": "sharedassets5.assets", "name": "Open",
+  "sample_rate": 24, "start_time": 0, "stop_time": 0.3333,
+  "loop": false, "mirror": false, "cycle_offset": 0, "curve_count": 9,
+  "curves": [
+    { "type": 4,               // 4=Transform, 1=GameObject, 23/137=renderer,
+                               // 95=Animator(muscle index), 114=MonoBehaviour
+      "attr_index": 4,         // Transform: 1 pos, 2 rot(quat), 3 scale, 4 euler
+      "attr_name": "",         // resolved property name for non-Transform targets
+      "attr_crc": 0,
+      "path_hash": 718797587,  // CRC32 of the binding path (0 = animator root)
+      "path": "Door",          // resolved path relative to the Animator (null = unresolved)
+      "paths": ["Door"],       // candidates: scene instances first, then prefab sources
+      "component": 0,          // which curve within the binding (x/y/z/w)
+      "keys": [t, v, inTangent, outTangent, …] }   // flat quadruplets (JsonUtility-safe)
+  ]
+}
+```
+
+`animations/controllers/<name>.json` — the runtime controller form
+(`m_TOS` hash→name table already applied):
+
+```jsonc
+{
+  "name": "DoorController",
+  "parameters": [ { "name": "Open", "type": "Bool", "index": 0,
+                    "default_float": 0, "default_int": 0, "default_bool": false } ],
+  "layers": [ { "name": "Base Layer", "state_machine": 0, "weight": 0,
+                "blend": 0, "ik": false, "synced": false } ],
+  "clip_table": [ { "index": 0, "path_id": 42, "file": "…", "name": "CloseIdle" } ],
+  "state_machines": [ {
+    "default_state": 0,
+    "states": [ { "name": "CloseIdle", "speed": 1, "loop": false,
+                  "write_default": true, "cycle_offset": 0, "mirror": false,
+                  "tag": "", "speed_param": "",
+                  "motion": { "kind": "clip", "clip": 0 },   // none | clip | tree
+                  "transitions": [ { "to": 2, "has_exit_time": true,
+                      "exit_time": 1, "duration": 0, "offset": 0,
+                      "fixed_duration": true, "interruption": 0,
+                      "ordered": true, "can_self": true,
+                      "conditions": [ { "mode": 1, "param": "Open",
+                                        "threshold": 0 } ] } ] } ],
+    "any_state_transitions": [ /* same shape */ ],
+    "selector_state_count": 0 } ],
+  "state_machine_behaviour_count": 0
+}
+```
+
+`"kind": "tree"` motions carry a flat node graph (`root` + per-node
+`blend_type`, a leaf `clip` index or `children` indices with `thresholds`,
+`positions`, `direct_params`) — the SceneBuilder rebuilds nested `BlendTree`
+sub-assets from it.
+
+Consumed by **RecRoom → Import Animations…** in the SceneBuilder, which
+creates `Assets/RecRoomRecreation/Animations/{Clips,Controllers}` — run it
+**before** importing scenes so the Animator wiring finds the controllers.
+
 This is the hand-off format consumed by `vrchat-world/Assets/RecRoomRecreation/Editor/SceneBuilder.cs`.
 
 ## Notes & known limitations
@@ -144,3 +210,14 @@ This is the hand-off format consumed by `vrchat-world/Assets/RecRoomRecreation/E
   (`detail_note` in the terrain JSON) — re-paint after import.
 * The source build is **Linear** color space (`manifest.color_space = 1`),
   matching VRChat's default project settings.
+* **Script-targeted animation curves** (24 curves on emote/menu-icon pulses)
+  bind CRC32s of fields on original MonoBehaviours — the scripts only exist in
+  the IL2CPP binary, so these export for reference but the importer skips them.
+* **Three glow material properties** (9 curves) CRC-match no shader/material
+  property name recoverable from the build; they export as raw `attr_crc`s and
+  the importer skips them (logged). `_TintColor` and `m_IsActive` resolve fine.
+* **Numeric Animator bindings** (42 curves on hand/camera clips) are exported
+  as raw indices and re-imported as humanoid muscle indices
+  (`HumanTrait.MuscleName[i]`); curves whose paths don't exist under the
+  Animator (e.g. avatar `Hand.Rig` parts, which aren't in any scene) bind
+  silently to nothing — the data is preserved in JSON either way.
