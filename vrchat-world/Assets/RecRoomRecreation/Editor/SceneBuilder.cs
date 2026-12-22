@@ -3,19 +3,36 @@ using System.Collections.Generic;
 using System.IO;
 using UnityEditor;
 using UnityEngine;
+using UnityEngine.Rendering;
 
 /// <summary>
 /// Rebuilds a Rec Room scene inside Unity from the JSON produced by
-/// tools/export_bundle.py (scenes/levelNN.json).
+/// tools/export_bundle.py (scenes/levelNN.json + terrains/*.json +
+/// meshes/*.uv1.json sidecars).
 ///
 /// Menu:
-///   RecRoom &gt; Import Scene JSON...        — build the hierarchy
+///   RecRoom &gt; Import Scene JSON...        — build the hierarchy + components
+///                                             + lighting settings
 ///   RecRoom &gt; Add VRC Scene Descriptor     — wires VRChat's descriptor via
 ///                                             reflection (safe without SDK)
 ///   RecRoom &gt; Create Spawn Points          — spawn container + 4 pads
 ///
-/// Meshes are resolved by asset name (import the exported OBJs first, e.g.
-/// into Assets/ImportedMeshes); textures likewise (Assets/ImportedTextures).
+/// What gets applied beyond plain geometry:
+///   * RenderSettings: skybox (recreated from shader/floats/colors/textures),
+///     ambient mode + colors + baked SH probe, fog, reflection settings.
+///   * LightmapSettings: baked lightmap textures (imported as linear),
+///     lightmaps mode, per-renderer lightmap index/scale-offset — so rooms
+///     keep their baked look WITHOUT re-baking.
+///   * Light probe positions (baked SH must be re-baked once: Lighting window
+///     → Generate Lighting).
+///   * Static flags heuristic (player builds strip m_StaticEditorFlags).
+///   * Full component set: LODGroup, Animator, SkinnedMeshRenderer bones,
+///     ReflectionProbe, WindZone, ParticleSystem(+Renderer), TrailRenderer,
+///     Cloth, Terrain (heightmaps/splats/alphamaps), ConfigurableJoint,
+///     NavMeshObstacle, AudioLowPassFilter, OcclusionArea, Canvas +
+///     RectTransform layout, LightProbeGroup.
+///   * UV1 sidecars restore lightmap UVs on imported meshes.
+///
 /// Gameplay MonoBehaviours are logged — attach the UdonSharp scripts from
 /// Assets/RecRoomRecreation/Scripts manually (Udon needs its own wiring).
 /// </summary>
@@ -25,6 +42,8 @@ public static class RecRoomSceneBuilder
     private static Dictionary<string, Texture2D> textureCache;
     private static Dictionary<string, Material> materialCache;
     private static readonly Dictionary<PrimitiveType, Mesh> primitiveCache = new Dictionary<PrimitiveType, Mesh>();
+    private static readonly HashSet<string> uv1Applied = new HashSet<string>();
+    private static readonly HashSet<string> linearTextures = new HashSet<string>();
 
     // ------------------------------------------------------------- JSON schema
 
@@ -36,8 +55,103 @@ public static class RecRoomSceneBuilder
         public string scene_manager;
         public int object_count;
         public int[] roots;
+        public SceneSettings settings;
         public ObjData[] objects;
     }
+
+    [Serializable]
+    private class SceneSettings
+    {
+        public RenderCfg render;
+        public LightmapCfg lightmap;
+        public NavMeshCfg navmesh;
+        public OcclusionCfg occlusion;
+    }
+
+    [Serializable]
+    private class RenderCfg
+    {
+        public bool fog;
+        public float[] fog_color;
+        public int fog_mode;
+        public float fog_density;
+        public float linear_fog_start;
+        public float linear_fog_end;
+        public float[] ambient_sky_color;
+        public float[] ambient_equator_color;
+        public float[] ambient_ground_color;
+        public float ambient_intensity;
+        public int ambient_mode;
+        public float[] subtractive_shadow_color;
+        public SkyboxCfg skybox;
+        public float halo_strength;
+        public float flare_strength;
+        public float flare_fade_speed;
+        public int default_reflection_mode;
+        public int default_reflection_resolution;
+        public int reflection_bounces;
+        public float reflection_intensity;
+        public float[] ambient_probe;   // 27 SH coefficients
+        public float[] indirect_specular_color;
+        public string sun;
+    }
+
+    [Serializable]
+    private class SkyboxCfg
+    {
+        public string material;
+        public string shader;
+        public string keywords;
+        public KVFloat[] floats;
+        public KVColor[] colors;
+        public KVTexture[] textures;
+    }
+
+    [Serializable] private class KVFloat { public string key; public float value; }
+    [Serializable] private class KVColor { public string key; public float[] value; }
+    [Serializable] private class KVTexture { public string key; public string texture; }
+
+    [Serializable]
+    private class LightmapCfg
+    {
+        public LightmapEntry[] lightmaps;
+        public int mode;
+        public bool use_shadowmask;
+        public GiCfg gi;
+        public ProbeCfg probes;
+    }
+
+    [Serializable]
+    private class LightmapEntry
+    {
+        public string name;
+        public int width;
+        public int height;
+        public int color_space;
+    }
+
+    [Serializable]
+    private class GiCfg
+    {
+        public float bounce_scale;
+        public float indirect_output_scale;
+        public float albedo_boost;
+        public int environment_lighting_mode;
+        public bool enable_baked_lightmaps;
+        public bool enable_realtime_lightmaps;
+    }
+
+    [Serializable]
+    private class ProbeCfg
+    {
+        public int count;
+        public float[] positions_flat; // x,y,z triplets (JsonUtility: no jagged arrays)
+        // SH coefficients are exported for reference but not injected — probes
+        // must be re-baked once after import (Lighting window).
+    }
+
+    [Serializable] private class NavMeshCfg { public bool has_data; }
+    [Serializable] private class OcclusionCfg { public bool settings_found; public string note; }
 
     [Serializable]
     private class ObjData
@@ -50,8 +164,11 @@ public static class RecRoomSceneBuilder
         public bool active = true;
         public int layer;
         public string tag;
+        public RectCfg rect;
         public MeshF meshfilter;
         public MeshR meshrenderer;
+        public MeshR skinnedmeshrenderer;
+        public PSRendererF particlesystemrenderer;
         public BoxC boxcollider;
         public SphC spherecollider;
         public CapC capsulecollider;
@@ -61,21 +178,340 @@ public static class RecRoomSceneBuilder
         public RbD rigidbody;
         public AudioD audiosource;
         public CamD camera;
+        public LodF lodgroup;
+        public AnimF animator;
+        public ReflF reflectionprobe;
+        public WindF windzone;
+        public PsF particlesystem;
+        public TrailF trailrenderer;
+        public ClothF cloth;
+        public TerrainF terrain;
+        public TerrainColliderF terraincollider;
+        public JointF configurablejoint;
+        public NavObsF navmeshobstacle;
+        public LowPassF audiolowpassfilter;
+        public OcclF occlusionarea;
+        public CanvasF canvas;
+        public CanvasRendererF canvasrenderer;
+        public LpgF lightprobegroup;
+        // Duplicate components on one GameObject (e.g. door = solid + trigger
+        // box colliders) — routed into typed arrays by the exporter.
+        public BoxC[] extra_boxcollider;
+        public SphC[] extra_spherecollider;
+        public CapC[] extra_capsulecollider;
+        public MeshC[] extra_meshcollider;
+        public AudioD[] extra_audiosource;
         public string[] scripts;
+        public ExtraF[] extra;
+    }
+
+    [Serializable] private class RectCfg
+    {
+        public float[] anchor_min;
+        public float[] anchor_max;
+        public float[] anchored_position;
+        public float[] size_delta;
+        public float[] pivot;
     }
 
     [Serializable] private class MeshF { public string type; public string mesh; }
     [Serializable] private class MatEntry { public string material; public string texture; }
-    [Serializable] private class MeshR { public string type; public MatEntry[] materials; }
+    [Serializable]
+    private class MeshR
+    {
+        public string type;
+        public MatEntry[] materials;
+        public int lightmap_index = 65535;
+        public float[] lightmap_offset;
+        public int reflection_probe_usage = 1;
+        public int light_probe_usage = 1;
+        public int probe_anchor = -1;
+        public string mesh;
+        public int[] bones;
+        public int root_bone = -1;
+        public bool update_when_offscreen;
+        public int quality;
+    }
+
+    [Serializable]
+    private class PSRendererF
+    {
+        public string type;
+        public MatEntry[] materials;
+        public int lightmap_index = 65535;
+        public float[] lightmap_offset;
+        public int reflection_probe_usage = 1;
+        public int light_probe_usage = 1;
+        public int probe_anchor = -1;
+        public int render_mode;
+        public int sort_mode;
+        public string mesh;
+        public float min_particle_size;
+        public float max_particle_size = 1f;
+        public float[] pivot;
+        public int alignment;
+        public float sorting_fudge;
+    }
+
     [Serializable] private class BoxC { public string type; public float[] center; public float[] size; public bool is_trigger; }
     [Serializable] private class SphC { public string type; public float[] center; public float radius; public bool is_trigger; }
     [Serializable] private class CapC { public string type; public float[] center; public float radius; public float height; public int direction; public bool is_trigger; }
     [Serializable] private class MeshC { public string type; public string mesh; public bool convex; public bool is_trigger; }
-    [Serializable] private class LightD { public string type; public int light_type; public float[] color; public float intensity; public float range; public float spot_angle; public int shadows; }
+
+    [Serializable]
+    private class LightD
+    {
+        public string type;
+        public int light_type;
+        public float[] color;
+        public float intensity;
+        public float range;
+        public float spot_angle;
+        public int shadows;
+        public int bake_mode = 4;
+        public bool is_baked;
+        public int baking_output_type;
+        public long culling_mask = 4294967295L;
+        public float bounce_intensity = 1f;
+        public float[] area_size;
+    }
+
     [Serializable] private class TextD { public string type; public string text; public int font_size; public float character_size; }
     [Serializable] private class RbD { public string type; public float mass; public float drag; public bool is_kinematic; }
     [Serializable] private class AudioD { public string type; public string clip; public bool play_on_awake; public bool loop; public float volume; }
     [Serializable] private class CamD { public string type; public bool camera; public float fov; }
+
+    [Serializable]
+    private class LodF
+    {
+        public string type;
+        public int fade_mode;
+        public bool animate_cross_fading;
+        public float size = 1f;
+        public float[] reference_point;
+        public LodEntry[] lods;
+    }
+    [Serializable] private class LodEntry { public float screen_height; public float fade_width; public int[] renderers; }
+
+    [Serializable]
+    private class AnimF
+    {
+        public string type;
+        public string controller;
+        public bool apply_root_motion;
+        public int culling_mode;
+        public int update_mode;
+    }
+
+    [Serializable]
+    private class ReflF
+    {
+        public string type;
+        public int mode;
+        public int resolution = 128;
+        public float[] box_size;
+        public float[] box_offset;
+        public float near_clip = 0.3f;
+        public float far_clip = 1000f;
+        public int clear_flags = 1;
+        public float[] background_color;
+        public float intensity = 1f;
+        public float blend_distance;
+        public bool hdr = true;
+        public bool box_projection;
+        public bool render_dynamic_objects;
+        public bool use_occlusion_culling = true;
+        public int importance = 1;
+        public string baked_texture;
+    }
+
+    [Serializable]
+    private class WindF
+    {
+        public string type;
+        public int mode;
+        public float radius = 20f;
+        public float wind_main;
+        public float wind_turbulence;
+        public float wind_pulse_magnitude = 1f;
+        public float wind_pulse_frequency;
+    }
+
+    [Serializable]
+    private class PsF
+    {
+        public string type;
+        public float length = 5f;
+        public float simulation_speed = 1f;
+        public bool looping;
+        public bool prewarm;
+        public bool play_on_awake = true;
+        public int stop_action;
+        public int move_with_transform = 1;
+        public int scaling_mode = 1;
+        public float start_delay;
+        public float start_lifetime = 5f;
+        public float start_speed = 5f;
+        public float start_size = 1f;
+        public float[] start_color_min;
+        public float[] start_color_max;
+        public float gravity_modifier;
+        public int max_particles = 1000;
+        public bool emission_enabled = true;
+        public float emission_rate;
+        public bool shape_enabled = true;
+        public int shape_type;
+        public float shape_angle = 25f;
+        public float shape_radius = 1f;
+    }
+
+    [Serializable]
+    private class TrailF
+    {
+        public string type;
+        public float time;
+        public float min_vertex_distance = 0.1f;
+        public float width_multiplier = 1f;
+        public float[] width_curve;      // flattened [t,v, t,v...]
+        public float[] color_keys;       // flattened rgba,rgba...
+        public float[] alpha_keys;
+        public int alignment;
+        public int texture_mode;
+        public bool autodestruct;
+    }
+
+    [Serializable]
+    private class ClothF
+    {
+        public string type;
+        public float stretching_stiffness = 0.9f;
+        public float bending_stiffness = 0.7f;
+        public bool use_gravity = true;
+        public float damping = 0.2f;
+        public float[] external_acceleration;
+        public float[] random_acceleration;
+        public float world_velocity_scale = 0.5f;
+        public float world_acceleration_scale = 1f;
+        public float friction;
+        public float solver_frequency = 120f;
+        public bool use_continuous_collision;
+        public int coefficient_count;
+    }
+
+    [Serializable]
+    private class TerrainF
+    {
+        public string type;
+        public string terrain_data;
+        public int material_type;
+        public string material_template;
+        public float tree_distance = 2000f;
+        public float tree_billboard_distance = 50f;
+        public float detail_object_distance = 80f;
+        public float detail_object_density = 1f;
+        public float heightmap_pixel_error = 5f;
+        public float splat_map_distance = 1000f;
+        public bool cast_shadows;
+        public bool draw_heightmap = true;
+        public bool draw_trees_and_foliage = true;
+        public int reflection_probe_usage = 1;
+        public int lightmap_index = 65535;
+        public int heightmap_maximum_lod;
+    }
+
+    [Serializable] private class TerrainColliderF { public string type; public string terrain_data; public bool enable_tree_colliders = true; }
+
+    [Serializable]
+    private class JointF
+    {
+        public string type;
+        public int connected_body = -1;
+        public float[] anchor;
+        public float[] axis;
+        public float[] secondary_axis;
+        public bool auto_configure_connected_anchor = true;
+        public float[] connected_anchor;
+        public int x_motion;
+        public int y_motion;
+        public int z_motion;
+        public int angular_x_motion;
+        public int angular_y_motion;
+        public int angular_z_motion;
+        public float linear_limit;
+        public float low_angular_x_limit;
+        public float high_angular_x_limit;
+        public float angular_y_limit;
+        public float angular_z_limit;
+        public float x_drive_spring;
+        public float x_drive_damper;
+        public float y_drive_spring;
+        public float y_drive_damper;
+        public float z_drive_spring;
+        public float z_drive_damper;
+        public int projection_mode;
+        public float projection_distance = 0.1f;
+        public float projection_angle = 180f;
+        public bool configured_in_world_space;
+        public bool swap_bodies;
+        public bool enable_collision;
+        public float break_force = 3.4e38f;
+        public float break_torque = 3.4e38f;
+        public float mass_scale = 1f;
+        public float connected_mass_scale = 1f;
+    }
+
+    [Serializable]
+    private class NavObsF
+    {
+        public string type;
+        public int shape = 1;
+        public float[] extents;
+        public float[] center;
+        public float move_threshold = 0.1f;
+        public bool carve;
+        public bool carve_only_stationary = true;
+        public float time_to_stationary = 0.5f;
+    }
+
+    [Serializable] private class LowPassF { public string type; public float cutoff_frequency = 5000f; public float resonance_q = 1f; }
+    [Serializable] private class OcclF { public string type; public float[] center; public float[] size; public bool is_view_volume = true; }
+
+    [Serializable]
+    private class CanvasF
+    {
+        public string type;
+        public int render_mode;
+        public float plane_distance = 100f;
+        public int sorting_order;
+        public int sorting_layer_id;
+        public bool pixel_perfect;
+        public int target_display;
+    }
+
+    [Serializable] private class CanvasRendererF { public string type; public bool cull; public bool cull_transparent_mesh; }
+    [Serializable] private class LpgF { public string type; public bool is_light_probe_group; public bool has_baked_data; }
+    [Serializable] private class ExtraF { public string type; }
+
+    // Terrain sidecar ---------------------------------------------------------
+    [Serializable]
+    private class TerrainPayload
+    {
+        public string name;
+        public float[] size;
+        public int heightmap_resolution = 513;
+        public float heightmap_thickness = 1f;
+        public string heights_encoding;
+        public float heights_divisor = 65535f;
+        public string heights_b64;
+        public SplatEntry[] splats;
+        public AlphamapCfg alphamap;
+        public int tree_instance_count;
+        public string detail_note;
+    }
+    [Serializable] private class SplatEntry { public string texture; public string normal_map; public float[] tile_size; public float[] tile_offset; public float smoothness; }
+    [Serializable] private class AlphamapCfg { public string[] textures; public int resolution = 512; public int base_map_resolution = 1024; public int color_space; }
+
+    [Serializable] private class UV1Payload { public int channel; public int count; public float[] uv; }
 
     // ------------------------------------------------------------------ menus --
 
@@ -162,11 +598,13 @@ public static class RecRoomSceneBuilder
         }
 
         BuildCaches();
+        string sceneDir = Path.GetDirectoryName(jsonPath);
 
         string rootName = "RecRoom_" + data.level + (string.IsNullOrEmpty(data.display_name) ? "" : "_" + Sanitize(data.display_name));
         GameObject root = new GameObject(rootName);
         GameObject[] gos = new GameObject[data.objects.Length];
         var scriptSummary = new Dictionary<string, int>();
+        var log = new System.Text.StringBuilder();
 
         // 1) create
         for (int i = 0; i < data.objects.Length; i++)
@@ -197,28 +635,43 @@ public static class RecRoomSceneBuilder
             t.localRotation = ToQuat(o.rotation, Quaternion.identity);
             t.localScale = ToVec3(o.scale, Vector3.one);
 
+            if (o.rect != null)
+            {
+                RectTransform rt = go.GetComponent<RectTransform>();
+                if (rt == null) rt = go.AddComponent<RectTransform>();
+                rt.anchorMin = ToVec2(o.rect.anchor_min, new Vector2(0.5f, 0.5f));
+                rt.anchorMax = ToVec2(o.rect.anchor_max, new Vector2(0.5f, 0.5f));
+                rt.sizeDelta = ToVec2(o.rect.size_delta, Vector2.zero);
+                rt.pivot = ToVec2(o.rect.pivot, new Vector2(0.5f, 0.5f));
+                rt.anchoredPosition = ToVec2(o.rect.anchored_position, Vector2.zero);
+            }
+
             if (o.layer >= 0 && o.layer <= 31) go.layer = o.layer;
             if (!string.IsNullOrEmpty(o.tag) && o.tag != "0" && o.tag != "Untagged")
             {
                 try { go.tag = o.tag; } catch { /* tag not defined in project */ }
             }
 
-            ApplyComponents(go, o, scriptSummary);
+            ApplyComponents(go, o, gos, sceneDir, scriptSummary, log);
 
             if (!o.active) go.SetActive(false);
         }
 
-        int tris = 0;
+        // 4) scene settings (lighting, probes, static flags)
+        if (data.settings != null)
+        {
+            ApplySettings(data.settings, gos, log);
+        }
+
         var names = new List<string>(scriptSummary.Keys);
         names.Sort();
-        var sb = new System.Text.StringBuilder();
-        sb.AppendLine("[RecRoom] built " + rootName + " (" + data.objects.Length + " objects)");
-        if (!string.IsNullOrEmpty(data.scene_manager)) sb.AppendLine("  scene manager: " + data.scene_manager);
+        log.AppendLine("[RecRoom] built " + rootName + " (" + data.objects.Length + " objects)");
+        if (!string.IsNullOrEmpty(data.scene_manager)) log.AppendLine("  scene manager: " + data.scene_manager);
         foreach (string n in names)
         {
-            sb.Append("  script: ").Append(n).Append(" x").AppendLine(scriptSummary[n].ToString());
+            log.Append("  script: ").Append(n).Append(" x").AppendLine(scriptSummary[n].ToString());
         }
-        Debug.Log(sb.ToString());
+        Debug.Log(log.ToString());
 
         Selection.activeGameObject = root;
         return root;
@@ -226,7 +679,8 @@ public static class RecRoomSceneBuilder
 
     // -------------------------------------------------------------- components --
 
-    private static void ApplyComponents(GameObject go, ObjData o, Dictionary<string, int> scriptSummary)
+    private static void ApplyComponents(GameObject go, ObjData o, GameObject[] gos,
+        string sceneDir, Dictionary<string, int> scriptSummary, System.Text.StringBuilder log)
     {
         if (o.meshfilter != null && !string.IsNullOrEmpty(o.meshfilter.mesh))
         {
@@ -235,52 +689,62 @@ public static class RecRoomSceneBuilder
             {
                 MeshFilter mf = go.AddComponent<MeshFilter>();
                 mf.sharedMesh = mesh;
+                TryApplyUV1(mesh);
             }
         }
 
         if (o.meshrenderer != null && o.meshrenderer.materials != null)
         {
             MeshRenderer mr = go.AddComponent<MeshRenderer>();
-            var mats = new List<Material>();
-            foreach (MatEntry entry in o.meshrenderer.materials)
-            {
-                Material m = FindMaterial(entry);
-                if (m != null) mats.Add(m);
-            }
-            if (mats.Count > 0) mr.sharedMaterials = mats.ToArray();
-            else mr.sharedMaterial = DefaultMaterial();
+            ApplyRendererCommon(mr, o.meshrenderer, gos);
         }
 
-        if (o.boxcollider != null)
+        if (o.skinnedmeshrenderer != null)
         {
-            BoxCollider c = go.AddComponent<BoxCollider>();
-            c.center = ToVec3(o.boxcollider.center, Vector3.zero);
-            c.size = ToVec3(o.boxcollider.size, Vector3.one);
-            c.isTrigger = o.boxcollider.is_trigger;
+            SkinnedMeshRenderer smr = go.AddComponent<SkinnedMeshRenderer>();
+            ApplyRendererCommon(smr, o.skinnedmeshrenderer, gos);
+            if (!string.IsNullOrEmpty(o.skinnedmeshrenderer.mesh))
+            {
+                smr.sharedMesh = FindMesh(o.skinnedmeshrenderer.mesh);
+            }
+            if (o.skinnedmeshrenderer.bones != null)
+            {
+                var bones = new List<Transform>();
+                foreach (int idx in o.skinnedmeshrenderer.bones)
+                {
+                    if (idx >= 0 && idx < gos.Length) bones.Add(gos[idx].transform);
+                }
+                smr.bones = bones.ToArray();
+            }
+            if (o.skinnedmeshrenderer.root_bone >= 0 && o.skinnedmeshrenderer.root_bone < gos.Length)
+            {
+                smr.rootBone = gos[o.skinnedmeshrenderer.root_bone].transform;
+            }
+            smr.updateWhenOffscreen = o.skinnedmeshrenderer.update_when_offscreen;
         }
-        if (o.spherecollider != null)
-        {
-            SphereCollider c = go.AddComponent<SphereCollider>();
-            c.center = ToVec3(o.spherecollider.center, Vector3.zero);
-            c.radius = o.spherecollider.radius;
-            c.isTrigger = o.spherecollider.is_trigger;
-        }
-        if (o.capsulecollider != null)
-        {
-            CapsuleCollider c = go.AddComponent<CapsuleCollider>();
-            c.center = ToVec3(o.capsulecollider.center, Vector3.zero);
-            c.radius = o.capsulecollider.radius;
-            c.height = o.capsulecollider.height;
-            c.direction = o.capsulecollider.direction;
-            c.isTrigger = o.capsulecollider.is_trigger;
-        }
+
+        if (o.boxcollider != null) AddBoxCollider(go, o.boxcollider);
+        if (o.spherecollider != null) AddSphereCollider(go, o.spherecollider);
+        if (o.capsulecollider != null) AddCapsuleCollider(go, o.capsulecollider);
         if (o.meshcollider != null && !string.IsNullOrEmpty(o.meshcollider.mesh))
         {
-            MeshCollider c = go.AddComponent<MeshCollider>();
-            Mesh mesh = FindMesh(o.meshcollider.mesh);
-            if (mesh != null) c.sharedMesh = mesh;
-            c.convex = o.meshcollider.convex || o.meshcollider.is_trigger;
-            c.isTrigger = o.meshcollider.is_trigger;
+            AddMeshCollider(go, o.meshcollider);
+        }
+        if (o.extra_boxcollider != null)
+        {
+            foreach (BoxC p in o.extra_boxcollider) AddBoxCollider(go, p);
+        }
+        if (o.extra_spherecollider != null)
+        {
+            foreach (SphC p in o.extra_spherecollider) AddSphereCollider(go, p);
+        }
+        if (o.extra_capsulecollider != null)
+        {
+            foreach (CapC p in o.extra_capsulecollider) AddCapsuleCollider(go, p);
+        }
+        if (o.extra_meshcollider != null)
+        {
+            foreach (MeshC p in o.extra_meshcollider) AddMeshCollider(go, p);
         }
 
         if (o.light != null)
@@ -293,16 +757,36 @@ public static class RecRoomSceneBuilder
                 case 3: l.type = LightType.Spot; break; // area -> spot approximation
                 default: l.type = LightType.Directional; break;
             }
-            if (o.light.color != null && o.light.color.Length >= 3)
-            {
-                l.color = new Color(o.light.color[0], o.light.color[1], o.light.color[2],
-                    o.light.color.Length > 3 ? o.light.color[3] : 1f);
-            }
+            l.color = ToColor(o.light.color, Color.white);
             l.intensity = o.light.intensity;
             if (l.type == LightType.Spot) l.spotAngle = o.light.spot_angle;
             if (l.type != LightType.Directional) l.range = o.light.range;
             l.shadows = o.light.shadows == 0 ? LightShadows.None
                 : o.light.shadows == 1 ? LightShadows.Hard : LightShadows.Soft;
+            // Bake mode: prefer the baking output flag, else map m_Lightmapping
+            // (1=Mixed, 2=Baked, 4=Realtime — same numbers as LightmapBakeType).
+            if (o.light.is_baked)
+            {
+                l.lightmapBakeType = LightmapBakeType.Baked;
+            }
+            else if (o.light.bake_mode == 1)
+            {
+                l.lightmapBakeType = LightmapBakeType.Mixed;
+            }
+            else if (o.light.bake_mode == 2)
+            {
+                l.lightmapBakeType = LightmapBakeType.Baked;
+            }
+            else
+            {
+                l.lightmapBakeType = LightmapBakeType.Realtime;
+            }
+            l.cullingMask = unchecked((int)o.light.culling_mask); // 4294967295 -> -1
+            l.bounceIntensity = o.light.bounce_intensity;
+            if (o.light.area_size != null && o.light.area_size.Length >= 2)
+            {
+                l.areaSize = new Vector2(o.light.area_size[0], o.light.area_size[1]);
+            }
         }
 
         if (o.textmesh != null)
@@ -332,14 +816,17 @@ public static class RecRoomSceneBuilder
             rb.isKinematic = o.rigidbody.is_kinematic;
         }
 
-        if (o.audiosource != null && !string.IsNullOrEmpty(o.audiosource.clip))
+        if (o.audiosource != null) AddAudioSource(go, o.audiosource);
+        if (o.extra_audiosource != null)
         {
-            AudioSource src = go.AddComponent<AudioSource>();
-            AudioClip clip = FindAudioClip(o.audiosource.clip);
-            if (clip != null) src.clip = clip;
-            src.playOnAwake = o.audiosource.play_on_awake;
-            src.loop = o.audiosource.loop;
-            src.volume = o.audiosource.volume;
+            foreach (AudioD p in o.extra_audiosource) AddAudioSource(go, p);
+        }
+
+        if (o.audiolowpassfilter != null)
+        {
+            AudioLowPassFilter f = go.AddComponent<AudioLowPassFilter>();
+            f.cutoffFrequency = o.audiolowpassfilter.cutoff_frequency;
+            f.resonanceQ = o.audiolowpassfilter.resonance_q;
         }
 
         if (o.camera != null)
@@ -347,6 +834,332 @@ public static class RecRoomSceneBuilder
             Camera cam = go.AddComponent<Camera>();
             cam.fieldOfView = o.camera.fov > 0 ? o.camera.fov : 60f;
             cam.enabled = false; // never hijack the VRChat view
+        }
+
+        if (o.lodgroup != null)
+        {
+            LODGroup lg = go.AddComponent<LODGroup>();
+            if (o.lodgroup.lods != null && o.lodgroup.lods.Length > 0)
+            {
+                var lods = new LOD[o.lodgroup.lods.Length];
+                for (int i = 0; i < o.lodgroup.lods.Length; i++)
+                {
+                    LodEntry e = o.lodgroup.lods[i];
+                    var rends = new List<Renderer>();
+                    if (e.renderers != null)
+                    {
+                        foreach (int idx in e.renderers)
+                        {
+                            if (idx >= 0 && idx < gos.Length)
+                            {
+                                Renderer r = gos[idx].GetComponent<Renderer>();
+                                if (r != null) rends.Add(r);
+                            }
+                        }
+                    }
+                    lods[i] = new LOD(Mathf.Max(0.0001f, e.screen_height), rends.ToArray());
+                }
+                lg.SetLODs(lods);
+            }
+            lg.fadeMode = (LODFadeMode)o.lodgroup.fade_mode;
+            lg.animateCrossFading = o.lodgroup.animate_cross_fading;
+        }
+
+        if (o.animator != null)
+        {
+            Animator an = go.AddComponent<Animator>();
+            if (!string.IsNullOrEmpty(o.animator.controller))
+            {
+                RuntimeAnimatorController ctrl = FindAsset<RuntimeAnimatorController>(o.animator.controller, "t:AnimatorController");
+                if (ctrl != null) an.runtimeAnimatorController = ctrl;
+                else log.Append("  ! animator controller missing: ").AppendLine(o.animator.controller);
+            }
+            an.applyRootMotion = o.animator.apply_root_motion;
+            an.cullingMode = (AnimatorCullingMode)o.animator.culling_mode;
+            an.updateMode = (AnimatorUpdateMode)o.animator.update_mode;
+        }
+
+        if (o.reflectionprobe != null)
+        {
+            ReflectionProbe rp = go.AddComponent<ReflectionProbe>();
+            rp.mode = (ReflectionProbeMode)o.reflectionprobe.mode;
+            rp.resolution = o.reflectionprobe.resolution;
+            rp.boxSize = ToVec3(o.reflectionprobe.box_size, new Vector3(10, 10, 10));
+            rp.boxOffset = ToVec3(o.reflectionprobe.box_offset, Vector3.zero);
+            rp.clearFlags = (ReflectionProbeClearFlags)o.reflectionprobe.clear_flags;
+            rp.backgroundColor = ToColor(o.reflectionprobe.background_color, new Color(0.19f, 0.3f, 0.47f, 0f));
+            rp.intensity = o.reflectionprobe.intensity;
+            rp.blendDistance = o.reflectionprobe.blend_distance;
+            rp.hdr = o.reflectionprobe.hdr;
+            rp.boxProjection = o.reflectionprobe.box_projection;
+            rp.renderDynamicObjects = o.reflectionprobe.render_dynamic_objects;
+            rp.useOcclusionCulling = o.reflectionprobe.use_occlusion_culling;
+            rp.importance = o.reflectionprobe.importance;
+            if (!string.IsNullOrEmpty(o.reflectionprobe.baked_texture))
+            {
+                Texture baked = FindTexture(o.reflectionprobe.baked_texture);
+                if (baked != null) rp.bakedTexture = baked;
+            }
+        }
+
+        if (o.windzone != null)
+        {
+            WindZone wz = go.AddComponent<WindZone>();
+            wz.mode = (WindZoneMode)o.windzone.mode;
+            if (wz.mode == WindZoneMode.Spherical) wz.radius = o.windzone.radius;
+            wz.windMain = o.windzone.wind_main;
+            wz.windTurbulence = o.windzone.wind_turbulence;
+            wz.windPulseMagnitude = o.windzone.wind_pulse_magnitude;
+            wz.windPulseFrequency = o.windzone.wind_pulse_frequency;
+        }
+
+        if (o.particlesystem != null)
+        {
+            ParticleSystem ps = go.AddComponent<ParticleSystem>();
+            PsF p = o.particlesystem;
+            var main = ps.main;
+            main.duration = Mathf.Max(0.1f, p.length);
+            main.loop = p.looping;
+            main.prewarm = p.prewarm;
+            main.playOnAwake = p.play_on_awake;
+            main.simulationSpeed = p.simulation_speed;
+            main.stopAction = (ParticleSystemStopAction)p.stop_action;
+            main.simulationSpace = p.move_with_transform == 1
+                ? ParticleSystemSimulationSpace.Local : ParticleSystemSimulationSpace.World;
+            main.scalingMode = (ParticleSystemScalingMode)p.scaling_mode;
+            main.startDelay = new ParticleSystem.MinMaxCurve(p.start_delay);
+            main.startLifetime = new ParticleSystem.MinMaxCurve(p.start_lifetime);
+            main.startSpeed = new ParticleSystem.MinMaxCurve(p.start_speed);
+            main.startSize = new ParticleSystem.MinMaxCurve(p.start_size);
+            main.startColor = new ParticleSystem.MinMaxGradient(
+                ToColor(p.start_color_min, Color.white), ToColor(p.start_color_max, Color.white));
+            main.gravityModifier = p.gravity_modifier;
+            main.maxParticles = p.max_particles;
+
+            var em = ps.emission;
+            em.enabled = p.emission_enabled;
+            em.rateOverTime = new ParticleSystem.MinMaxCurve(p.emission_rate);
+
+            var sh = ps.shape;
+            sh.enabled = p.shape_enabled;
+            sh.shapeType = (ParticleSystemShapeType)p.shape_type;
+            sh.angle = p.shape_angle;
+            sh.radius = p.shape_radius;
+
+            if (o.particlesystemrenderer != null)
+            {
+                ParticleSystemRenderer psr = go.GetComponent<ParticleSystemRenderer>();
+                if (psr == null) psr = go.AddComponent<ParticleSystemRenderer>();
+                PSRendererF pr = o.particlesystemrenderer;
+                psr.renderMode = (ParticleSystemRenderMode)pr.render_mode;
+                psr.sortMode = (ParticleSystemSortMode)pr.sort_mode;
+                if (!string.IsNullOrEmpty(pr.mesh))
+                {
+                    Mesh m = FindMesh(pr.mesh);
+                    if (m != null) psr.mesh = m;
+                }
+                psr.minParticleSize = pr.min_particle_size;
+                psr.maxParticleSize = pr.max_particle_size;
+                psr.pivot = ToVec3(pr.pivot, Vector3.zero);
+                psr.alignment = (ParticleSystemAlignmentMode)pr.alignment;
+                psr.sortingFudge = pr.sorting_fudge;
+                if (pr.materials != null && pr.materials.Length > 0)
+                {
+                    Material m = FindMaterial(pr.materials[0]);
+                    if (m != null) psr.sharedMaterial = m;
+                }
+            }
+        }
+        else if (o.particlesystemrenderer != null)
+        {
+            go.AddComponent<ParticleSystemRenderer>();
+        }
+
+        if (o.trailrenderer != null)
+        {
+            TrailRenderer tr = go.AddComponent<TrailRenderer>();
+            TrailF p = o.trailrenderer;
+            tr.time = p.time;
+            tr.minVertexDistance = p.min_vertex_distance;
+            tr.autodestruct = p.autodestruct;
+            tr.alignment = (ParticleSystemAlignmentMode)p.alignment;
+            tr.textureMode = (ParticleSystemTextureMode)p.texture_mode;
+            if (p.width_curve != null && p.width_curve.Length >= 4)
+            {
+                int n = p.width_curve.Length / 2;
+                var keys = new Keyframe[n];
+                for (int i = 0; i < n; i++)
+                {
+                    keys[i] = new Keyframe(p.width_curve[i * 2], p.width_curve[i * 2 + 1]);
+                }
+                tr.widthCurve = new AnimationCurve(keys);
+            }
+            if (p.color_keys != null && p.color_keys.Length >= 4)
+            {
+                var grad = new Gradient();
+                int nck = p.color_keys.Length / 4;
+                var ckeys = new GradientColorKey[nck];
+                for (int i = 0; i < nck; i++)
+                {
+                    float pos = nck == 1 ? 0f : (float)i / (nck - 1);
+                    ckeys[i] = new GradientColorKey(
+                        new Color(p.color_keys[i * 4], p.color_keys[i * 4 + 1], p.color_keys[i * 4 + 2]),
+                        pos);
+                }
+                int nak = p.alpha_keys != null ? p.alpha_keys.Length : 0;
+                var akeys = new GradientAlphaKey[Mathf.Max(1, nak)];
+                if (nak > 0)
+                {
+                    for (int i = 0; i < nak; i++)
+                    {
+                        float pos = nak == 1 ? 0f : (float)i / (nak - 1);
+                        akeys[i] = new GradientAlphaKey(p.alpha_keys[i], pos);
+                    }
+                }
+                else
+                {
+                    akeys[0] = new GradientAlphaKey(1f, 0f);
+                }
+                grad.SetKeys(ckeys, akeys);
+                tr.colorGradient = grad;
+            }
+        }
+
+        if (o.cloth != null)
+        {
+            Cloth cl = go.AddComponent<Cloth>();
+            cl.stretchingStiffness = o.cloth.stretching_stiffness;
+            cl.bendingStiffness = o.cloth.bending_stiffness;
+            cl.useGravity = o.cloth.use_gravity;
+            cl.damping = o.cloth.damping;
+            cl.externalAcceleration = ToVec3(o.cloth.external_acceleration, Vector3.zero);
+            cl.randomAcceleration = ToVec3(o.cloth.random_acceleration, Vector3.zero);
+            cl.worldVelocityScale = o.cloth.world_velocity_scale;
+            cl.worldAccelerationScale = o.cloth.world_acceleration_scale;
+            cl.friction = o.cloth.friction;
+            // solverFrequency/continuous collision + per-vertex coefficients are
+            // left at defaults; Unity re-derives coefficients from the mesh.
+        }
+
+        if (o.terrain != null)
+        {
+            Terrain t = go.AddComponent<Terrain>();
+            TerrainPayload tp = LoadTerrainPayload(o.terrain.terrain_data, sceneDir);
+            if (tp != null)
+            {
+                t.terrainData = CreateTerrainData(tp, log);
+            }
+            else
+            {
+                log.Append("  ! terrain data missing: ").AppendLine(o.terrain.terrain_data);
+            }
+            t.treeDistance = o.terrain.tree_distance;
+            t.treeBillboardDistance = o.terrain.tree_billboard_distance;
+            t.detailObjectDistance = o.terrain.detail_object_distance;
+            t.detailObjectDensity = o.terrain.detail_object_density;
+            t.heightmapPixelError = o.terrain.heightmap_pixel_error;
+            t.splatMapDistance = o.terrain.splat_map_distance;
+            t.drawHeightmap = o.terrain.draw_heightmap;
+            t.drawTreesAndFoliage = o.terrain.draw_trees_and_foliage;
+            t.reflectionProbeUsage = (ReflectionProbeUsage)o.terrain.reflection_probe_usage;
+            t.heightmapMaximumLOD = o.terrain.heightmap_maximum_lod;
+            t.lightmapIndex = o.terrain.lightmap_index;
+            if (o.terrain.lightmap_index != 65535 && o.terrain.lightmap_index >= 0)
+            {
+                // Terrain lightmap scale/offset defaults (1,1,0,0) are fine.
+            }
+        }
+
+        if (o.terraincollider != null && !string.IsNullOrEmpty(o.terraincollider.terrain_data))
+        {
+            // TerrainCollider shares the Terrain's TerrainData on the same GO.
+            Terrain t = go.GetComponent<Terrain>();
+            if (t != null && t.terrainData != null)
+            {
+                TerrainCollider tc = go.GetComponent<TerrainCollider>();
+                if (tc == null) tc = go.AddComponent<TerrainCollider>();
+                tc.terrainData = t.terrainData;
+            }
+        }
+
+        if (o.configurablejoint != null)
+        {
+            ConfigurableJoint j = go.AddComponent<ConfigurableJoint>();
+            JointF p = o.configurablejoint;
+            if (p.connected_body >= 0 && p.connected_body < gos.Length)
+            {
+                j.connectedBody = gos[p.connected_body].GetComponent<Rigidbody>();
+            }
+            j.anchor = ToVec3(p.anchor, Vector3.zero);
+            j.axis = ToVec3(p.axis, Vector3.right);
+            j.secondaryAxis = ToVec3(p.secondary_axis, Vector3.up);
+            j.autoConfigureConnectedAnchor = p.auto_configure_connected_anchor;
+            j.connectedAnchor = ToVec3(p.connected_anchor, Vector3.zero);
+            j.xMotion = (ConfigurableJointMotion)p.x_motion;
+            j.yMotion = (ConfigurableJointMotion)p.y_motion;
+            j.zMotion = (ConfigurableJointMotion)p.z_motion;
+            j.angularXMotion = (ConfigurableJointAngularMotion)p.angular_x_motion;
+            j.angularYMotion = (ConfigurableJointAngularMotion)p.angular_y_motion;
+            j.angularZMotion = (ConfigurableJointAngularMotion)p.angular_z_motion;
+            j.linearLimit = new SoftJointLimit { limit = p.linear_limit };
+            j.lowAngularXLimit = new SoftJointLimit { limit = p.low_angular_x_limit };
+            j.highAngularXLimit = new SoftJointLimit { limit = p.high_angular_x_limit };
+            j.angularYLimit = new SoftJointLimit { limit = p.angular_y_limit };
+            j.angularZLimit = new SoftJointLimit { limit = p.angular_z_limit };
+            j.xDrive = new JointDrive { positionSpring = p.x_drive_spring, positionDamper = p.x_drive_damper, maximumForce = float.MaxValue };
+            j.yDrive = new JointDrive { positionSpring = p.y_drive_spring, positionDamper = p.y_drive_damper, maximumForce = float.MaxValue };
+            j.zDrive = new JointDrive { positionSpring = p.z_drive_spring, positionDamper = p.z_drive_damper, maximumForce = float.MaxValue };
+            j.projectionMode = (JointProjectionMode)p.projection_mode;
+            j.projectionDistance = p.projection_distance;
+            j.projectionAngle = p.projection_angle;
+            j.configuredInWorldSpace = p.configured_in_world_space;
+            j.swapBodies = p.swap_bodies;
+            j.enableCollision = p.enable_collision;
+            j.breakForce = p.break_force;
+            j.breakTorque = p.break_torque;
+            j.massScale = p.mass_scale;
+            j.connectedMassScale = p.connected_mass_scale;
+        }
+
+        if (o.navmeshobstacle != null)
+        {
+            NavMeshObstacle obs = go.AddComponent<NavMeshObstacle>();
+            NavObsF p = o.navmeshobstacle;
+            obs.shape = (NavMeshObstacleShape)p.shape;
+            obs.extents = ToVec3(p.extents, new Vector3(0.5f, 0.5f, 0.5f));
+            obs.center = ToVec3(p.center, Vector3.zero);
+            obs.carve = p.carve;
+            obs.carveOnlyStationary = p.carve_only_stationary;
+        }
+
+        if (o.occlusionarea != null)
+        {
+            OcclusionArea oa = go.AddComponent<OcclusionArea>();
+            oa.center = ToVec3(o.occlusionarea.center, Vector3.zero);
+            oa.size = ToVec3(o.occlusionarea.size, Vector3.one);
+            oa.isViewVolume = o.occlusionarea.is_view_volume;
+        }
+
+        if (o.canvas != null)
+        {
+            Canvas c = go.GetComponent<Canvas>();
+            if (c == null) c = go.AddComponent<Canvas>();
+            c.renderMode = (RenderMode)o.canvas.render_mode;
+            c.planeDistance = o.canvas.plane_distance;
+            c.sortingOrder = o.canvas.sorting_order;
+            c.sortingLayerID = o.canvas.sorting_layer_id;
+            c.pixelPerfect = o.canvas.pixel_perfect;
+            c.targetDisplay = o.canvas.target_display;
+        }
+
+        if (o.canvasrenderer != null)
+        {
+            if (go.GetComponent<CanvasRenderer>() == null) go.AddComponent<CanvasRenderer>();
+        }
+
+        if (o.lightprobegroup != null)
+        {
+            if (go.GetComponent<LightProbeGroup>() == null) go.AddComponent<LightProbeGroup>();
         }
 
         if (o.scripts != null)
@@ -359,9 +1172,273 @@ public static class RecRoomSceneBuilder
                 scriptSummary[s] = scriptSummary.ContainsKey(s) ? scriptSummary[s] + 1 : 1;
             }
         }
+        if (o.extra != null && o.extra.Length > 0)
+        {
+            foreach (ExtraF e in o.extra)
+            {
+                log.Append("  ! ignored duplicate component of unhandled type: ").AppendLine(e.type);
+            }
+        }
     }
 
-    // ------------------------------------------------------------------ caches --
+    // ------------------------------------------------- helper component adds --
+
+    private static void AddBoxCollider(GameObject go, BoxC p)
+    {
+        BoxCollider c = go.AddComponent<BoxCollider>();
+        c.center = ToVec3(p.center, Vector3.zero);
+        c.size = ToVec3(p.size, Vector3.one);
+        c.isTrigger = p.is_trigger;
+    }
+
+    private static void AddSphereCollider(GameObject go, SphC p)
+    {
+        SphereCollider c = go.AddComponent<SphereCollider>();
+        c.center = ToVec3(p.center, Vector3.zero);
+        c.radius = p.radius;
+        c.isTrigger = p.is_trigger;
+    }
+
+    private static void AddCapsuleCollider(GameObject go, CapC p)
+    {
+        CapsuleCollider c = go.AddComponent<CapsuleCollider>();
+        c.center = ToVec3(p.center, Vector3.zero);
+        c.radius = p.radius;
+        c.height = p.height;
+        c.direction = p.direction;
+        c.isTrigger = p.is_trigger;
+    }
+
+    private static void AddMeshCollider(GameObject go, MeshC p)
+    {
+        MeshCollider c = go.AddComponent<MeshCollider>();
+        Mesh mesh = FindMesh(p.mesh);
+        if (mesh != null) c.sharedMesh = mesh;
+        c.convex = p.convex || p.is_trigger;
+        c.isTrigger = p.is_trigger;
+    }
+
+    private static void AddAudioSource(GameObject go, AudioD p)
+    {
+        if (string.IsNullOrEmpty(p.clip)) return;
+        AudioSource src = go.AddComponent<AudioSource>();
+        AudioClip clip = FindAudioClip(p.clip);
+        if (clip != null) src.clip = clip;
+        src.playOnAwake = p.play_on_awake;
+        src.loop = p.loop;
+        src.volume = p.volume;
+    }
+
+    private static void ApplyRendererCommon(Renderer r, MeshR p, GameObject[] gos)
+    {
+        if (p.materials != null)
+        {
+            var mats = new List<Material>();
+            foreach (MatEntry entry in p.materials)
+            {
+                Material m = FindMaterial(entry);
+                if (m != null) mats.Add(m);
+            }
+            if (mats.Count > 0) r.sharedMaterials = mats.ToArray();
+            else r.sharedMaterial = DefaultMaterial();
+        }
+        r.lightmapIndex = p.lightmap_index;
+        if (p.lightmap_offset != null && p.lightmap_offset.Length >= 4)
+        {
+            r.lightmapScaleOffset = new Vector4(
+                p.lightmap_offset[0], p.lightmap_offset[1],
+                p.lightmap_offset[2], p.lightmap_offset[3]);
+        }
+        r.reflectionProbeUsage = (ReflectionProbeUsage)p.reflection_probe_usage;
+        r.lightProbeUsage = (LightProbeUsage)p.light_probe_usage;
+        if (p.probe_anchor >= 0 && p.probe_anchor < gos.Length)
+        {
+            r.probeAnchor = gos[p.probe_anchor].transform;
+        }
+    }
+
+    // --------------------------------------------------------------- settings --
+
+    private static void ApplySettings(SceneSettings s, GameObject[] gos, System.Text.StringBuilder log)
+    {
+        if (s.render != null)
+        {
+            RenderCfg r = s.render;
+            RenderSettings.fog = r.fog;
+            RenderSettings.fogColor = ToColor(r.fog_color, Color.white);
+            RenderSettings.fogMode = r.fog_mode == 1 ? FogMode.Linear
+                : r.fog_mode == 2 ? FogMode.Exponential : FogMode.ExponentialSquared;
+            RenderSettings.fogDensity = r.fog_density;
+            RenderSettings.fogStartDistance = r.linear_fog_start;
+            RenderSettings.fogEndDistance = r.linear_fog_end;
+
+            RenderSettings.ambientMode = r.ambient_mode == 1 ? AmbientMode.Trilight
+                : r.ambient_mode == 3 ? (AmbientMode)3 : AmbientMode.Skybox;
+            RenderSettings.ambientSkyColor = ToColor(r.ambient_sky_color, Color.white);
+            RenderSettings.ambientEquatorColor = ToColor(r.ambient_equator_color, Color.gray);
+            RenderSettings.ambientGroundColor = ToColor(r.ambient_ground_color, Color.gray);
+            RenderSettings.ambientIntensity = r.ambient_intensity;
+            RenderSettings.subtractiveShadowColor = ToColor(r.subtractive_shadow_color, new Color(0.42f, 0.478f, 0.627f));
+
+            RenderSettings.haloStrength = r.halo_strength;
+            RenderSettings.flareStrength = r.flare_strength;
+            RenderSettings.flareFadeSpeed = r.flare_fade_speed;
+            RenderSettings.defaultReflectionMode = (DefaultReflectionMode)r.default_reflection_mode;
+            RenderSettings.defaultReflectionResolution = r.default_reflection_resolution;
+            RenderSettings.reflectionBounces = r.reflection_bounces;
+            RenderSettings.reflectionIntensity = r.reflection_intensity;
+
+            if (r.ambient_probe != null && r.ambient_probe.Length >= 27)
+            {
+                var sh = new SphericalHarmonicsL2();
+                for (int i = 0; i < 27; i++)
+                {
+                    sh[i / 3, i % 3] = r.ambient_probe[i];
+                }
+                RenderSettings.ambientProbe = sh;
+            }
+
+            if (r.skybox != null)
+            {
+                Shader shader = null;
+                if (!string.IsNullOrEmpty(r.skybox.shader)) shader = Shader.Find(r.skybox.shader);
+                if (shader == null) shader = Shader.Find("Skybox/Procedural");
+                if (shader != null)
+                {
+                    Material mat = new Material(shader);
+                    mat.name = string.IsNullOrEmpty(r.skybox.material) ? "RecRoom_Skybox" : r.skybox.material;
+                    if (r.skybox.floats != null)
+                    {
+                        foreach (KVFloat f in r.skybox.floats)
+                        {
+                            if (mat.HasProperty(f.key)) mat.SetFloat(f.key, f.value);
+                        }
+                    }
+                    if (r.skybox.colors != null)
+                    {
+                        foreach (KVColor c in r.skybox.colors)
+                        {
+                            if (mat.HasProperty(c.key)) mat.SetColor(c.key, ToColor(c.value, Color.white));
+                        }
+                    }
+                    if (r.skybox.textures != null)
+                    {
+                        foreach (KVTexture t in r.skybox.textures)
+                        {
+                            Texture tex = FindTexture(t.texture);
+                            if (tex != null && mat.HasProperty(t.key)) mat.SetTexture(t.key, tex);
+                        }
+                    }
+                    RenderSettings.skybox = mat;
+                }
+            }
+
+            if (!string.IsNullOrEmpty(r.sun))
+            {
+                log.Append("  sun light (by name): ").AppendLine(r.sun);
+            }
+        }
+
+        if (s.lightmap != null)
+        {
+            LightmapCfg lm = s.lightmap;
+            LightmapSettings.lightmapsMode = (LightmapsMode)lm.mode;
+
+            if (lm.lightmaps != null && lm.lightmaps.Length > 0)
+            {
+                var datas = new List<LightmapData>();
+                foreach (LightmapEntry e in lm.lightmaps)
+                {
+                    EnsureLinearImport(e.name);
+                    Texture2D tex = FindTexture(e.name);
+                    if (tex != null)
+                    {
+                        datas.Add(new LightmapData { lightmapColor = tex });
+                    }
+                    else
+                    {
+                        log.Append("  ! lightmap texture missing: ").AppendLine(e.name);
+                    }
+                }
+                if (datas.Count > 0) LightmapSettings.lightmaps = datas.ToArray();
+                log.Append("  applied ").Append(datas.Count).AppendLine(
+                    " baked lightmap(s) — meshes keep UV1 via sidecars; no re-bake needed for statics");
+            }
+
+            if (lm.gi != null)
+            {
+                log.Append("  GI config (enter in Lighting window if re-baking): baked=")
+                    .Append(lm.gi.enable_baked_lightmaps)
+                    .Append(" bounce=").Append(lm.gi.bounce_scale)
+                    .Append(" indirect=").Append(lm.gi.indirect_output_scale)
+                    .Append(" albedo=").Append(lm.gi.albedo_boost).AppendLine();
+            }
+
+            if (lm.probes != null && lm.probes.positions_flat != null && lm.probes.positions_flat.Length >= 3)
+            {
+                int applied = ApplyProbePositions(lm.probes.positions_flat, gos);
+                log.Append("  applied ").Append(applied).Append(" light probe position(s); ")
+                    .Append("run Lighting → Generate Lighting once to bake SH ")
+                    .Append("(original coefficients exported for reference)").AppendLine();
+            }
+        }
+
+        if (s.navmesh != null && s.navmesh.has_data)
+        {
+            log.AppendLine("  note: scene had baked navmesh data — re-bake via Window > AI > Navigation if needed");
+        }
+        if (s.occlusion != null && !string.IsNullOrEmpty(s.occlusion.note))
+        {
+            log.Append("  occlusion: ").AppendLine(s.occlusion.note);
+        }
+
+        // Static flags heuristic: player builds strip m_StaticEditorFlags, so
+        // re-mark what the lightmap data implies (GI/batching/occlusion).
+        int marked = 0;
+        foreach (GameObject go in gos)
+        {
+            Renderer r = go.GetComponent<Renderer>();
+            if (r == null) continue;
+            if (r.lightmapIndex == 65535 || r.lightmapIndex < 0) continue;
+            var flags = GameObjectUtility.GetStaticEditorFlags(go);
+            flags |= StaticEditorFlags.ContributeGI | StaticEditorFlags.BatchingStatic
+                   | StaticEditorFlags.OccluderStatic | StaticEditorFlags.OccludeeStatic
+                   | StaticEditorFlags.ReflectionProbeStatic;
+            GameObjectUtility.SetStaticEditorFlags(go, flags);
+            marked++;
+        }
+        if (marked > 0) log.Append("  marked ").Append(marked).AppendLine(" lightmapped object(s) static (heuristic)");
+    }
+
+    /// <summary>Put probe positions on the scene's first LightProbeGroup.</summary>
+    private static int ApplyProbePositions(float[] flat, GameObject[] gos)
+    {
+        LightProbeGroup group = null;
+        foreach (GameObject go in gos)
+        {
+            group = go.GetComponent<LightProbeGroup>();
+            if (group != null) break;
+        }
+        if (group == null)
+        {
+            GameObject host = new GameObject("RecRoom_LightProbes");
+            group = host.AddComponent<LightProbeGroup>();
+        }
+        var so = new SerializedObject(group);
+        SerializedProperty prop = so.FindProperty("m_Positions");
+        if (prop == null || !prop.isArray) return 0;
+        int n = flat.Length / 3;
+        prop.arraySize = n;
+        for (int i = 0; i < n; i++)
+        {
+            prop.GetArrayElementAtIndex(i).vector3Value =
+                new Vector3(flat[i * 3], flat[i * 3 + 1], flat[i * 3 + 2]);
+        }
+        so.ApplyModifiedPropertiesWithoutUndo();
+        return n;
+    }
+
+    // ---------------------------------------------------------------- caches --
 
     private static void BuildCaches()
     {
@@ -402,6 +1479,37 @@ public static class RecRoomSceneBuilder
         Mesh m;
         if (meshCache != null && meshCache.TryGetValue(name, out m)) return m;
         return null;
+    }
+
+    private static void TryApplyUV1(Mesh mesh)
+    {
+            if (mesh == null || mesh.name == null || !uv1Applied.Add(mesh.name)) return;
+        try
+        {
+            var existing = new List<Vector2>();
+            mesh.GetUVs(1, existing);
+            if (existing.Count > 0) return; // already has lightmap UVs
+            string assetPath = AssetDatabase.GetAssetPath(mesh);
+            if (string.IsNullOrEmpty(assetPath)) return;
+            string dir = Path.GetDirectoryName(assetPath);
+            string side = Path.Combine(dir ?? "",
+                Path.GetFileNameWithoutExtension(assetPath) + ".uv1.json");
+            if (!File.Exists(side)) return;
+            UV1Payload data = JsonUtility.FromJson<UV1Payload>(File.ReadAllText(side));
+            if (data == null || data.uv == null || data.uv.Length < 4) return;
+            int n = data.uv.Length / 2;
+            var v2 = new Vector2[n];
+            for (int i = 0; i < n; i++)
+            {
+                v2[i] = new Vector2(data.uv[i * 2], data.uv[i * 2 + 1]);
+            }
+            mesh.uv1 = v2;
+            EditorUtility.SetDirty(mesh);
+        }
+        catch (Exception e)
+        {
+            Debug.LogWarning("[RecRoom] UV1 sidecar failed for " + mesh.name + ": " + e.Message);
+        }
     }
 
     private static Mesh Primitive(PrimitiveType type)
@@ -449,16 +1557,239 @@ public static class RecRoomSceneBuilder
         return defaultMat;
     }
 
-    private static AudioClip FindAudioClip(string name)
+    private static Texture2D FindTexture(string name)
     {
-        string[] guids = AssetDatabase.FindAssets("t:AudioClip " + name);
-        foreach (string g in guids)
+        if (string.IsNullOrEmpty(name)) return null;
+        Texture2D tex;
+        if (textureCache != null && textureCache.TryGetValue(name, out tex)) return tex;
+        return null;
+    }
+
+    /// <summary>Lightmaps must import as linear (color_space=1 in the source).</summary>
+    private static void EnsureLinearImport(string name)
+    {
+        if (string.IsNullOrEmpty(name) || !linearTextures.Add(name)) return;
+        try
         {
-            string p = AssetDatabase.GUIDToAssetPath(g);
-            AudioClip c = AssetDatabase.LoadAssetAtPath<AudioClip>(p);
-            if (c != null && c.name == name) return c;
+            Texture2D tex = FindTexture(name);
+            if (tex == null) return;
+            string path = AssetDatabase.GetAssetPath(tex);
+            if (string.IsNullOrEmpty(path)) return;
+            TextureImporter imp = AssetImporter.GetAtPath(path) as TextureImporter;
+            if (imp != null && imp.sRGBTexture)
+            {
+                imp.sRGBTexture = false;
+                imp.SaveAndReimport();
+                Debug.Log("[RecRoom] set linear import for lightmap " + name);
+            }
+        }
+        catch (Exception e)
+        {
+            Debug.LogWarning("[RecRoom] lightmap import tweak failed for " + name + ": " + e.Message);
+        }
+    }
+
+    private static T FindAsset<T>(string name, string filter) where T : UnityEngine.Object
+    {
+        foreach (string guid in AssetDatabase.FindAssets(filter))
+        {
+            string p = AssetDatabase.GUIDToAssetPath(guid);
+            UnityEngine.Object o = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(p);
+            if (o != null && o.name == name)
+            {
+                T t = o as T;
+                if (t != null) return t;
+            }
         }
         return null;
+    }
+
+    private static AudioClip FindAudioClip(string name)
+    {
+        return FindAsset<AudioClip>(name, "t:AudioClip " + name);
+    }
+
+    // ---------------------------------------------------------------- terrains --
+
+    private static TerrainPayload LoadTerrainPayload(string name, string sceneDir)
+    {
+        if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(sceneDir)) return null;
+        string[] candidates =
+        {
+            Path.Combine(sceneDir, "terrains", name + ".json"),
+            Path.Combine(sceneDir, "..", "terrains", name + ".json"),
+            Path.Combine(sceneDir, name + ".json"),
+        };
+        foreach (string c in candidates)
+        {
+            if (File.Exists(c))
+            {
+                try
+                {
+                    return JsonUtility.FromJson<TerrainPayload>(File.ReadAllText(c));
+                }
+                catch (Exception e)
+                {
+                    Debug.LogWarning("[RecRoom] terrain parse failed " + c + ": " + e.Message);
+                }
+            }
+        }
+        return null;
+    }
+
+    private static TerrainData CreateTerrainData(TerrainPayload tp, System.Text.StringBuilder log)
+    {
+        if (tp == null || string.IsNullOrEmpty(tp.heights_b64)) return null;
+
+        // Reuse a previously created asset so re-imports don't duplicate.
+        TerrainData td = FindAsset<TerrainData>(tp.name, "t:TerrainData");
+        bool fresh = td == null;
+        if (fresh) td = new TerrainData();
+
+        int res = tp.heightmap_resolution > 0 ? tp.heightmap_resolution : 513;
+        td.heightmapResolution = res;
+        if (tp.size != null && tp.size.Length >= 3)
+        {
+            td.size = new Vector3(tp.size[0], tp.size[1], tp.size[2]);
+        }
+
+        byte[] raw = Convert.FromBase64String(tp.heights_b64);
+        int count = raw.Length / 2;
+        var u16 = new ushort[count];
+        Buffer.BlockCopy(raw, 0, u16, 0, raw.Length);
+        int w = res, h = Mathf.Max(1, count / Mathf.Max(1, w));
+        var heights = new float[h, w];
+        float div = tp.heights_divisor > 0 ? tp.heights_divisor : 65535f;
+        for (int y = 0; y < h; y++)
+        {
+            for (int x = 0; x < w; x++)
+            {
+                int i = y * w + x;
+                heights[y, x] = i < u16.Length ? u16[i] / div : 0f;
+            }
+        }
+        td.SetHeights(0, 0, heights);
+
+        // Splat layers (TerrainLayers) + alphamap weights.
+        if (tp.splats != null && tp.splats.Length > 0)
+        {
+            var layers = new TerrainLayer[tp.splats.Length];
+            for (int i = 0; i < tp.splats.Length; i++)
+            {
+                SplatEntry s = tp.splats[i];
+                TerrainLayer layer = FindAsset<TerrainLayer>(s.texture ?? (tp.name + "_layer" + i), "t:TerrainLayer");
+                if (layer == null)
+                {
+                    layer = ScriptableObject.CreateInstance<TerrainLayer>();
+                    layer.name = (string.IsNullOrEmpty(s.texture) ? tp.name : s.texture) + "_Layer";
+                    if (!string.IsNullOrEmpty(s.texture))
+                    {
+                        Texture2D diff = FindTexture(s.texture);
+                        if (diff != null) layer.diffuseTexture = diff;
+                    }
+                    if (s.tile_size != null && s.tile_size.Length >= 2)
+                    {
+                        layer.tileSize = new Vector2(s.tile_size[0], s.tile_size[1]);
+                    }
+                    if (s.tile_offset != null && s.tile_offset.Length >= 2)
+                    {
+                        layer.tileOffset = new Vector2(s.tile_offset[0], s.tile_offset[1]);
+                    }
+                    layer.smoothness = s.smoothness;
+                    string folder = "Assets/ImportedTerrain";
+                    if (!AssetDatabase.IsValidFolder(folder))
+                    {
+                        AssetDatabase.CreateFolder("Assets", "ImportedTerrain");
+                    }
+                    string safe = Sanitize(layer.name);
+                    if (AssetDatabase.LoadAssetAtPath<TerrainLayer>(folder + "/" + safe + ".asset") == null)
+                    {
+                        AssetDatabase.CreateAsset(layer, folder + "/" + safe + ".asset");
+                    }
+                    else
+                    {
+                        layer = AssetDatabase.LoadAssetAtPath<TerrainLayer>(folder + "/" + safe + ".asset");
+                    }
+                }
+                layers[i] = layer;
+            }
+            td.terrainLayers = layers;
+
+            if (tp.alphamap != null && tp.alphamap.textures != null && tp.alphamap.textures.Length > 0)
+            {
+                try
+                {
+                    string texName = tp.alphamap.textures[0];
+                    Texture2D alphaTex = EnsureReadable(texName);
+                    if (alphaTex != null)
+                    {
+                        td.alphamapResolution = tp.alphamap.resolution > 0 ? tp.alphamap.resolution : 512;
+                        Color[] px = alphaTex.GetPixels();
+                        int aw = alphaTex.width, ah = alphaTex.height;
+                        int layersN = Mathf.Min(tp.splats.Length, 4);
+                        var alphas = new float[ah, aw, layersN];
+                        for (int y = 0; y < ah; y++)
+                        {
+                            for (int x = 0; x < aw; x++)
+                            {
+                                Color c = px[y * aw + x];
+                                float[] ch = { c.r, c.g, c.b, c.a };
+                                for (int l = 0; l < layersN; l++)
+                                {
+                                    alphas[y, x, l] = ch[l];
+                                }
+                            }
+                        }
+                        td.SetAlphamaps(0, 0, alphas);
+                    }
+                    else
+                    {
+                        log.Append("  ! alphamap texture missing: ").AppendLine(texName);
+                    }
+                }
+                catch (Exception e)
+                {
+                    log.Append("  ! alphamap apply failed: ").AppendLine(e.Message);
+                }
+            }
+        }
+
+        if (fresh)
+        {
+            string folder = "Assets/ImportedTerrain";
+            if (!AssetDatabase.IsValidFolder(folder))
+            {
+                AssetDatabase.CreateFolder("Assets", "ImportedTerrain");
+            }
+            string path = folder + "/" + Sanitize(tp.name) + ".asset";
+            if (AssetDatabase.LoadAssetAtPath<TerrainData>(path) == null)
+            {
+                AssetDatabase.CreateAsset(td, path);
+            }
+            else
+            {
+                td = AssetDatabase.LoadAssetAtPath<TerrainData>(path);
+            }
+        }
+        return td;
+    }
+
+    /// <summary>Load a texture with isReadable enabled (needed for alphamaps).</summary>
+    private static Texture2D EnsureReadable(string name)
+    {
+        Texture2D tex = FindTexture(name);
+        if (tex == null) return null;
+        string path = AssetDatabase.GetAssetPath(tex);
+        if (string.IsNullOrEmpty(path)) return tex;
+        TextureImporter imp = AssetImporter.GetAtPath(path) as TextureImporter;
+        if (imp != null && !imp.isReadable)
+        {
+            imp.isReadable = true;
+            imp.SaveAndReimport();
+            tex = AssetDatabase.LoadAssetAtPath<Texture2D>(path);
+            if (tex != null && textureCache != null) textureCache[name] = tex;
+        }
+        return tex;
     }
 
     // ----------------------------------------------------------------- helpers --
@@ -469,10 +1800,22 @@ public static class RecRoomSceneBuilder
         return new Vector3(a[0], a[1], a[2]);
     }
 
+    private static Vector2 ToVec2(float[] a, Vector2 fallback)
+    {
+        if (a == null || a.Length < 2) return fallback;
+        return new Vector2(a[0], a[1]);
+    }
+
     private static Quaternion ToQuat(float[] a, Quaternion fallback)
     {
         if (a == null || a.Length < 4) return fallback;
         return new Quaternion(a[0], a[1], a[2], a[3]);
+    }
+
+    private static Color ToColor(float[] a, Color fallback)
+    {
+        if (a == null || a.Length < 3) return fallback;
+        return new Color(a[0], a[1], a[2], a.Length > 3 ? a[3] : 1f);
     }
 
     private static string Sanitize(string s)

@@ -30,18 +30,29 @@ Assets/RecRoomRecreation/
        --meshes --textures --audio
    ```
 
-   Then copy `work/export/meshes/*.obj` → `Assets/ImportedMeshes/`,
-   `work/export/textures/*.png` → `Assets/ImportedTextures/`,
-   `work/export/audio/*` → `Assets/ImportedAudio/`. Let Unity import them.
+   Then copy `work/export/meshes/*.obj` **and `work/export/meshes/*.uv1.json`**
+   → `Assets/ImportedMeshes/` (sidecars must sit next to their OBJ — they
+   restore lightmap UVs), `work/export/textures/*.png` →
+   `Assets/ImportedTextures/`, `work/export/audio/*` → `Assets/ImportedAudio/`,
+   and `work/export/terrains/` → keep next to your `scenes/` JSON folder (the
+   builder finds `../terrains/<name>.json`). Let Unity import them.
 4. **Build the room**: menu **RecRoom → Import Scene JSON…** → pick
    `work/export/scenes/level7.json` (the Locker Room hub) etc.
    The builder creates the full hierarchy, meshes, materials, colliders,
-   lights, text and rigidbodies, and logs which gameplay scripts the original
-   scene used (so you know where to attach the UdonSharp equivalents).
-5. **Wire the VRChat side**:
+   lights, text, rigidbodies **and applies the exported lighting settings**
+   (skybox, ambient + SH probe, fog, baked lightmaps + UV1 sidecars, light
+   bake modes, static-flag heuristic, light-probe positions, occlusion-area
+   volumes, terrain heightmaps/splats). It logs which gameplay scripts the
+   original scene used (so you know where to attach the UdonSharp equivalents).
+5. **Lighting follow-up** (details below): run *Window → Rendering →
+   Lighting → Generate Lighting* **once** (probes only — lightmaps are already
+   assigned), then bake occlusion if the room has `OcclusionArea`s.
+6. **Wire the VRChat side**:
    * **RecRoom → Add VRC Scene Descriptor**, assign the spawn points
      (**RecRoom → Create Spawn Points**), set locomotion to **Teleport**
-     (matches Rec Room's original comfort mode).
+     (matches Rec Room's original comfort mode); set Respawn Height and
+     Object-Behaviour-at-Respawn = Respawn (balls/flags), capacities to the
+     original player counts (6–8).
    * Add one `ActivityScoreboard` per activity; set `modeNames`,
      `activityName`, and drag the game behaviour into `game`.
    * Add the game behaviour (e.g. `DodgeballGame`), fill `scoreboard`,
@@ -51,7 +62,7 @@ Assets/RecRoomRecreation/
      `OnJoinGameButtonPress / OnStartGameButtonPress /
      OnSwitchTeamButtonPress / OnSwitchModeButtonPress` — same names as the
      original `GameScoreboardView` handlers.
-6. **Build & Publish** from the SDK control panel.
+7. **Build & Publish** from the SDK control panel.
 
 ## Object checklist (per interactive prop)
 
@@ -64,6 +75,40 @@ Assets/RecRoomRecreation/
 | door | plain `GameObject`, referenced by `QuestRoom.door` |
 | teleport region | trigger collider + `RoomTeleporter` (target assigned) |
 | activity poster | `ActivityPortal` (+ optional `VRCPortalMarker` for cross-world links) |
+| scene camera (disabled) | candidate for the descriptor's *Reference Camera* (clip planes / post-fx) |
+
+## Lighting & culling (what the import gives you, what to run once)
+
+The exporter recovers the original's lighting **config and data**; the builder
+applies it automatically:
+
+| recovered | applied as | your one-time follow-up |
+|---|---|---|
+| Skybox material (shader + floats + colors + textures) | recreated material → `RenderSettings.skybox` | — |
+| Ambient mode/colors/intensity + baked SH probe | `RenderSettings.ambient*` / `ambientProbe` | — |
+| Fog (mode/color/density/range) | `RenderSettings.fog*` | — |
+| Baked lightmap textures (linear) + per-renderer `lightmapIndex`/`ScaleOffset` | `LightmapSettings.lightmaps` + renderer UVs; **UV1 sidecars** restore mesh lightmap UVs | textures import as linear automatically (SceneBuilder flips `sRGBTexture`) |
+| Light bake modes (`m_Lightmapping`/baking output) | `Light.lightmapBakeType` (Baked/Mixed/Realtime) | — |
+| Light-probe positions + original SH coefficients | positions → `LightProbeGroup` (coefficients exported as reference) | **Generate Lighting once** — Unity has no API to inject baked probe SH, so probes re-bake fast (geometry only) |
+| `OcclusionArea` volumes | recreated components | **bake occlusion**: Window → Rendering → Occlusion Culling (bake params aren't in player builds — set smallest-occluder ≈ 0.05, far ≈ 50000, then Bake) |
+| GI config (bounce/indirect/albedo, baked on/off) | logged by the builder | enter in the Lighting window **only if** you re-bake |
+| Static flags | heuristic: lightmapped renderers → ContributeGI + Batching + Occluder/Occludee + ReflectionProbeStatic | review; mark any extra static geo you add |
+| Terrain heightmaps/splats/alphamaps (5 terrains) | `TerrainData` assets in `Assets/ImportedTerrain/` | grass/detail + trees not exported — re-paint if needed |
+| NavMesh data presence | logged | bake via Window → AI → Navigation only if a room needs it (rare for VRChat) |
+
+VRChat expects baked lighting (especially on Android), reflection probes baked
+*after* geometry, and occlusion baked *last*, before upload.
+
+## Ecosystem tools (optional)
+
+* **[CyanTrigger](https://github.com/CyanLaser/CyanTrigger)** — visual, in-scene
+  Udon compiler (SDK2-Trigger-like UI, works with UdonGraph/UdonSharp). Handy
+  for quick per-room wiring (doors, buttons, posters) without writing a
+  behaviour. Deprecated by its author — keep core gameplay in the repo's
+  UdonSharp scripts; use CyanTrigger only for glue.
+* **[UdonVR/Udon](https://github.com/UdonVR/Udon)** — community library of
+  ready-made UdonSharp scripts/prefabs (Basics/Games/Toys) to crib patterns
+  from or drop in as-is (link back if you use it in a world).
 
 ## Design notes (why the code looks like this)
 

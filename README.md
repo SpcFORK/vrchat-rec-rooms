@@ -60,7 +60,7 @@ cat ep1cv0.bin op07q8.bin > public.data.unityweb
 python3 -m venv .venv && .venv/bin/pip install -r tools/requirements.txt
 .venv/bin/python tools/extract_unityweb.py public.data.unityweb work/extracted
 
-# 3. export rooms/meshes/textures (~1 min, ~530 MB)
+# 3. export rooms/meshes/textures/lighting (~1 min, ~630 MB)
 .venv/bin/python tools/export_bundle.py work/extracted/data.unity3d work/export \
     --meshes --textures --audio
 ```

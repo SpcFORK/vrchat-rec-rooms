@@ -19,6 +19,62 @@ and the UdonSharp scripts in `vrchat-world/`.
 | Component caps | 1024 active PhysBones/Contacts | decorative physics only where needed |
 | Content policy | VRChat forbids infringing content; Rec Room assets © Against Gravity | see §3 |
 
+### 1b. VRChat API research (fetched from creators.vrchat.com, Dec 2026)
+
+**`VRC_SceneDescriptor`** (required on exactly one object; adding it via the SDK
+Builder also spawns the `[VRCWorld]` object):
+
+| field | notes for this project |
+|---|---|
+| `Spawns` (Transform[]) + `Spawn Radius` / `Spawn Order` / `Spawn Orientation` | SceneBuilder's *Create Spawn Points* menu builds the pads; Sequential/Random per room feel |
+| `Reference Camera` | camera whose clipping/post-fx apply to players — our export keeps scene cameras disabled, add one dedicated |
+| `Respawn Height -Y` (default −100) | set per room (e.g. −50 for gym courts) |
+| `Object Behaviour At Respawn` | **Respawn** so `VRCObjectSync` balls/flags return to start |
+| `Forbid Free Modification` / `Forbid User Portals` | enable for gameplay worlds |
+| `Interact Passthrough` | layer mask for interactions (SDK 3.9+; Item layer) |
+| capacity | `Maximum Capacity` (hard cap) + `Recommended Capacity` (public-list soft cap) — set to original player counts (6–8) |
+
+**Lighting / culling** (VRChat worlds use the Built-in RP, Unity 2022.3.22f1):
+
+* Baked lightmaps + light probes + reflection probes are the expected setup;
+  Android guidance calls baked lighting *essential* (baked GI, extensive
+  probes, low lightmap resolution).
+* Occlusion culling is supported and recommended (`Window → Rendering →
+  Occlusion Culling`, bake before upload; Far plane capped at 50 000). Clear
+  the bake while editing static geometry, re-bake before upload.
+* Skybox/ambient/fog live in the scene's RenderSettings + Lighting window —
+  exactly what our export now transfers (`settings.render` / `settings.lightmap`).
+* Static flags (Contribute GI / Batching / Occluder / Occludee / Reflection
+  Probe Static) drive all of the above; they are editor-only data, so the
+  SceneBuilder re-applies them heuristically from lightmap assignments.
+
+**Pipeline capability this unlocks:** the export now carries baked lightmaps,
+per-renderer lightmap index/offset, mesh UV1 sidecars, skybox material
+(shader + floats + colors + textures), ambient SH probe, fog, GI config, light
+bake modes, probe positions and occlusion-area volumes → a rebuilt room keeps
+its original *look* with **one** Generate-Lighting pass (probes only), instead
+of a full re-bake from scratch.
+
+### 1c. Ecosystem tools researched
+
+* **[CyanTrigger](https://github.com/CyanLaser/CyanTrigger)** — in-scene Udon
+  compiler with an SDK2-Trigger-style interface; works with UdonGraph and
+  UdonSharp, full access to the Udon API (variables, networking, custom
+  actions; wiki covers Networking/Variables/Best-Practices). Useful for
+  wiring quick scene logic (doors, buttons, portals) **without writing code**
+  — e.g. per-room interaction polish where a full UdonSharp behaviour is
+  overkill. ⚠ The project is **deprecated** (no new features; author points to
+  official tools), so it still works today but shouldn't be a load-bearing
+  dependency: core gameplay stays in the repo's UdonSharp scripts.
+* **[UdonVR/Udon](https://github.com/UdonVR/Udon)** — community compilation of
+  ready-made UdonSharp scripts/prefabs (Basics / Games / Toys) with a link-back
+  request. Good reference implementations for common patterns (scoreboards,
+  doors, pickups) and a source of vetted prefabs to compare our wiring against.
+* Official docs: [Worlds components](https://creators.vrchat.com/worlds/components/),
+  [VRC Scene Descriptor](https://creators.vrchat.com/worlds/components/vrc_scenedescriptor/),
+  [UdonSharp](https://creators.vrchat.com/worlds/udon/udonsharp/) (Awake note),
+  [first world](https://creators.vrchat.com/worlds/creating-your-first-world/).
+
 ## 2. Target architecture
 
 **Decision: hub world + one world per activity family** (VRChat cannot load
@@ -47,10 +103,13 @@ Kart Racing (13) is prototype content → backlog, optional.
 ```
 bins/ → tools/extract_unityweb.py → data.unity3d
       → tools/export_bundle.py --meshes --textures --audio
-      → export/scenes/*.json + meshes/*.obj + textures/*.png
-      → Unity: SceneBuilder menu rebuilds the hierarchy (Editor/SceneBuilder.cs)
-      → manual pass: merge meshes, bake light, add VRC_SceneDescriptor + spawns
+      → export/scenes/*.json (+ settings block) + terrains/*.json
+        + meshes/*.obj + meshes/*.uv1.json + textures/*.png
+      → Unity: SceneBuilder menu rebuilds hierarchy, components AND lighting
+               (RenderSettings, lightmaps, probes, static flags, occlusion areas)
+      → merge meshes, Generate Lighting (probes only), add VRC_SceneDescriptor + spawns
       → attach UdonSharp gameplay scripts (vrchat-world/Assets/.../Scripts)
+        (optional: CyanTrigger for quick in-scene wiring; UdonVR/Udon as prefab reference)
 ```
 
 ## 3. Legal / content-policy track (decide before uploading)
@@ -96,7 +155,7 @@ possession-based objects (balls, flags, guns) transfer ownership on grab.
 | **3 — Paintball** | one map first (River), CTF flags + grenades + shields + guns, 9:00 timer, Team Battle mode; then Homestead & Quarry | `PaintballCTF`, `PaintballFlag`, `PaintballGun` |
 | **4 — leisure** | Disc Golf (17/18): holes, par scoring, powerups; 3D Charades (8): cards, timer, 3D-pen stand-in; Event Room (15) social | `DiscGolfCourse`, `DiscGolfBasket`, `CharadesGame` |
 | **5 — Quest** | Epic Quest (16): rooms, doors, encounters, knight/ground/flying enemies, swords/bow, checkpoint respawn | `QuestDungeon`, `QuestEnemy` |
-| **6 — polish & ship** | Dorm Room (10) avatar-mirror area, lighting bake, mesh merge, occlusion, perf pass (≤250k tris), SDK validate, Android cut, upload | SceneBuilder + manual |
+| **6 — polish & ship** | Dorm Room (10) avatar-mirror area, light-probe bake (lightmaps transfer as-is), mesh merge, occlusion re-bake (exported areas), perf pass (≤250k tris), SDK validate, Android cut, upload | SceneBuilder + manual |
 
 Each phase ends with: SDK **Build & Validate** clean, ClientSim playtest of the
 game loop, triangle/material count logged, and (for Android) size < 100 MB.
