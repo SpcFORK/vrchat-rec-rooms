@@ -361,6 +361,453 @@ def parse_monobehaviour(raw: bytes, sf, index: BundleIndex) -> dict | None:
     return {"class": cls or "MonoBehaviour", "name": name}
 
 
+# ------------------------------------------------------------ uGUI payloads --
+# Type-tree-less UnityEngine.UI.* component payloads. Field layouts are
+# derived from Unity-Technologies/uGUI @ tag 2017.4.16f1 (the UI assembly
+# shipped with this build's Unity 2017.4.x) and the UnityEvent wire format
+# from UnityCsReference 2019.1 (m_TypeName still serialized there; later
+# releases dropped it). Every parse is validated by full consumption of the
+# payload (<=3 bytes of trailing alignment slack), and the m_EditorClassIdentifier
+# presence is decided per payload by trying both offsets.
+
+
+class _UIR:
+    """Cursor reader over a type-tree-less MonoBehaviour payload (format 17).
+
+    Alignment: every field aligns to min(4, natural size); bool/byte are 1,
+    strings align their content to 4 afterwards, PPtrs are i32+i64 at align 4.
+    """
+
+    __slots__ = ("b", "o", "end")
+
+    def __init__(self, b: bytes, o: int, end: int | None = None):
+        self.b = b
+        self.o = o
+        self.end = len(b) if end is None else end
+
+    def _al(self, a: int) -> None:
+        r = self.o % a
+        if r:
+            self.o += a - r
+        if self.o > self.end:
+            raise EOFError
+
+    def i32(self) -> int:
+        self._al(4)
+        if self.o + 4 > self.end:
+            raise EOFError
+        v = struct.unpack_from("<i", self.b, self.o)[0]
+        self.o += 4
+        return v
+
+    def f32(self) -> float:
+        self._al(4)
+        if self.o + 4 > self.end:
+            raise EOFError
+        v = struct.unpack_from("<f", self.b, self.o)[0]
+        self.o += 4
+        return v
+
+    def byte(self) -> int:
+        if self.o >= self.end:
+            raise EOFError
+        v = self.b[self.o]
+        self.o += 1
+        return v
+
+    def boolean(self) -> bool:
+        # Unity's binary format aligns bool fields to 4 (size 1, align 4):
+        # consecutive bools land 4 bytes apart, confirmed against raw payloads.
+        self._al(4)
+        v = self.byte()
+        return v != 0
+
+    def u16(self) -> int:
+        self._al(2)
+        if self.o + 2 > self.end:
+            raise EOFError
+        v = struct.unpack_from("<H", self.b, self.o)[0]
+        self.o += 2
+        return v
+
+    def string(self) -> str:
+        n = self.i32()
+        if n < 0 or self.o + n > self.end:
+            raise ValueError(f"bad string length {n}")
+        v = self.b[self.o:self.o + n].decode("utf-8", "replace")
+        self.o += n
+        self._al(4)
+        return v
+
+    def pptr(self) -> dict:
+        fid = self.i32()
+        if self.o + 8 > self.end:
+            raise EOFError
+        pid = struct.unpack_from("<q", self.b, self.o)[0]
+        self.o += 8
+        return {"file_id": fid, "path_id": pid}
+
+    def color(self) -> list:
+        return [self.f32(), self.f32(), self.f32(), self.f32()]
+
+    def vec2(self) -> list:
+        return [self.f32(), self.f32()]
+
+    def rect(self) -> list:
+        return [self.f32(), self.f32(), self.f32(), self.f32()]
+
+
+def _ui_go(ctx: dict, pptr: dict) -> int:
+    """Resolve any component/GameObject PPtr to its scene record index.
+
+    Returns -1 for null/unresolvable references so the JSON carries a plain
+    int (JsonUtility cannot represent nullable ints).
+    """
+    key = ctx["index"].resolve(ctx["sf"], pptr)
+    if not key:
+        return -1
+    pid = key[1]
+    gpid = ctx["comp_to_go"].get(pid)
+    if gpid is None and pid in ctx["gos"]:
+        gpid = pid
+    idx = ctx["index_of"].get(gpid) if gpid is not None else None
+    return idx if idx is not None else -1
+
+
+def _ui_name(ctx: dict, pptr: dict) -> str | None:
+    key = ctx["index"].resolve(ctx["sf"], pptr)
+    return ctx["index"].name_of(key) if key else None
+
+
+def _ui_sprite(ctx: dict, pptr: dict) -> dict | None:
+    """Resolve a Sprite PPtr to importable metadata (texture + atlas rect)."""
+    key = ctx["index"].resolve(ctx["sf"], pptr)
+    if not key:
+        return None
+    cache = ctx.setdefault("_sprite_cache", {})
+    if key in cache:
+        return cache[key]
+    info = None
+    ssf, obj = ctx["index"]._object(key)
+    if obj is not None:
+        try:
+            d = obj.read_typetree()
+        except Exception:
+            d = None
+        if d is not None:
+            # UnityPy typetrees use bare keys (x/y/width/...), some builds m_*.
+            rect = d.get("m_Rect") or {}
+            piv = d.get("m_Pivot") or {}
+            bord = d.get("m_Border") or {}
+
+            def _k(v, a, b):
+                return _f(v.get(a, v.get(b)))
+
+            rd = d.get("m_RD") or {}
+            tex = None
+            if ssf is not None:
+                tp = (d.get("m_Texture") or d.get("m_AtlasTexture")
+                      or (rd.get("texture") if isinstance(rd, dict) else None))
+                tex = ctx["index"].name_of(ctx["index"].resolve(ssf, tp))
+            info = {
+                "texture": tex,
+                "rect": [_k(rect, "x", "m_X"), _k(rect, "y", "m_Y"),
+                         _k(rect, "width", "m_Width"), _k(rect, "height", "m_Height")],
+                "pivot": [_k(piv, "x", "m_X"), _k(piv, "y", "m_Y")],
+                "ppu": _f(d.get("m_PixelsToUnits", d.get("m_PixelsPerUnit")), 100.0),
+                "border": [_k(bord, "x", "m_X"), _k(bord, "y", "m_Y"),
+                           _k(bord, "z", "m_Z"), _k(bord, "w", "m_W")],
+            }
+    cache[key] = info
+    return info
+
+
+def _ui_uevent(r: "_UIR", ctx: dict) -> dict:
+    """UnityEvent: PersistentCallGroup { m_Calls: [...] } + m_TypeName."""
+    n = r.i32()
+    if not 0 <= n <= 256:
+        raise ValueError(f"bad persistent call count {n}")
+    calls = []
+    for _ in range(n):
+        tgt = r.pptr()
+        method = r.string()
+        mode = r.i32()
+        ao = r.pptr()
+        aat = r.string()
+        ai = r.i32()
+        af = r.f32()
+        ass = r.string()
+        ab = r.boolean()
+        state = r.i32()
+        calls.append({
+            "target": _ui_go(ctx, tgt),
+            "method": method,
+            "mode": mode,
+            "arg_object": _ui_go(ctx, ao),
+            "arg_type": aat,
+            "arg_int": ai,
+            "arg_float": af,
+            "arg_string": ass,
+            "arg_bool": ab,
+            "state": state,
+        })
+    return {"calls": calls, "type_name": r.string()}
+
+
+def _ui_selectable(r: "_UIR", ctx: dict) -> dict:
+    nav_mode = r.i32()
+    nav = [_ui_go(ctx, r.pptr()) for _ in range(4)]  # up, down, left, right
+    return {
+        "navigation": {"mode": nav_mode, "select": nav},
+        "transition": r.i32(),
+        # ColorBlock: normal, highlighted, pressed, disabled + multiplier, fade
+        "colors": [r.color() for _ in range(4)] + [r.f32(), r.f32()],
+        # SpriteState: highlighted, pressed, disabled sprites
+        "sprite_state": [_ui_sprite(ctx, r.pptr()) for _ in range(3)],
+        "anim_triggers": [r.string() for _ in range(4)],
+        "interactable": r.boolean(),
+        "target_graphic": _ui_go(ctx, r.pptr()),
+    }
+
+
+def _ui_graphic(r: "_UIR", ctx: dict) -> dict:
+    """Graphic + MaskableGraphic prefix shared by Image/Text/RawImage."""
+    mat = _ui_name(ctx, r.pptr())
+    if mat:
+        ctx["stats"].setdefault("_materials", set()).add(mat)
+    return {
+        "material": mat,
+        "color": r.color(),
+        "raycast_target": r.boolean(),
+        "on_cull": _ui_uevent(r, ctx),  # MaskableGraphic.m_OnCullStateChanged
+    }
+
+
+def _ui_image(r: "_UIR", ctx: dict) -> dict:
+    d = _ui_graphic(r, ctx)
+    sp = _ui_sprite(ctx, r.pptr())
+    d["sprite"] = sp
+    if sp and sp.get("texture"):
+        ctx["stats"].setdefault("_textures", set()).add(("ui", sp["texture"]))
+    d["image_type"] = r.i32()
+    d["preserve_aspect"] = r.boolean()
+    d["fill_center"] = r.boolean()
+    d["fill_method"] = r.i32()
+    d["fill_amount"] = r.f32()
+    d["fill_clockwise"] = r.boolean()
+    d["fill_origin"] = r.i32()
+    return d
+
+
+def _ui_text(r: "_UIR", ctx: dict) -> dict:
+    d = _ui_graphic(r, ctx)
+    font = _ui_name(ctx, r.pptr())
+    if font:
+        ctx["stats"].setdefault("_fonts", set()).add(font)
+    d.update({
+        "font": font,
+        "font_size": r.i32(),
+        "font_style": r.i32(),
+        "best_fit": r.boolean(),
+        "min_size": r.i32(),
+        "max_size": r.i32(),
+        "alignment": r.i32(),
+        "align_by_geometry": r.boolean(),
+        "rich_text": r.boolean(),
+        "horizontal_overflow": r.i32(),
+        "vertical_overflow": r.i32(),
+        "line_spacing": r.f32(),
+        "text": r.string(),
+    })
+    return d
+
+
+def _ui_rawimage(r: "_UIR", ctx: dict) -> dict:
+    d = _ui_graphic(r, ctx)
+    tex = _ui_name(ctx, r.pptr())
+    if tex:
+        ctx["stats"].setdefault("_textures", set()).add(("ui", tex))
+    d.update({"texture": tex, "uv_rect": r.rect()})
+    return d
+
+
+def _ui_button(r: "_UIR", ctx: dict) -> dict:
+    d = _ui_selectable(r, ctx)
+    d["on_click"] = _ui_uevent(r, ctx)
+    return d
+
+
+def _ui_slider(r: "_UIR", ctx: dict) -> dict:
+    d = _ui_selectable(r, ctx)
+    d["fill_rect"] = _ui_go(ctx, r.pptr())
+    d["handle_rect"] = _ui_go(ctx, r.pptr())
+    d["direction"] = r.i32()
+    d["min_value"] = r.f32()
+    d["max_value"] = r.f32()
+    d["whole_numbers"] = r.boolean()
+    d["value"] = r.f32()
+    d["on_value_changed"] = _ui_uevent(r, ctx)
+    return d
+
+
+def _ui_layoutelement(r: "_UIR", ctx: dict) -> dict:
+    return {
+        "ignore_layout": r.boolean(),
+        "min_width": r.f32(), "min_height": r.f32(),
+        "preferred_width": r.f32(), "preferred_height": r.f32(),
+        "flexible_width": r.f32(), "flexible_height": r.f32(),
+        "layout_priority": r.i32(),
+    }
+
+
+def _ui_shadow(r: "_UIR", ctx: dict) -> dict:
+    """Shadow and Outline (Outline adds no serialized fields)."""
+    return {
+        "effect_color": r.color(),
+        "effect_distance": r.vec2(),
+        "use_graphic_alpha": r.boolean(),
+    }
+
+
+def _ui_mask(r: "_UIR", ctx: dict) -> dict:
+    return {"show_mask_graphic": r.boolean()}
+
+
+def _ui_canvas_scaler(r: "_UIR", ctx: dict) -> dict:
+    return {
+        "scale_mode": r.i32(),
+        "reference_pixels_per_unit": r.f32(),
+        "scale_factor": r.f32(),
+        "reference_resolution": r.vec2(),
+        "screen_match_mode": r.i32(),
+        "match_width_or_height": r.f32(),
+        "physical_unit": r.i32(),
+        "fallback_screen_dpi": r.f32(),
+        "default_sprite_dpi": r.f32(),
+        "dynamic_pixels_per_unit": r.f32(),
+    }
+
+
+def _ui_graphic_raycaster(r: "_UIR", ctx: dict) -> dict:
+    return {
+        "ignore_reversed_graphics": r.boolean(),
+        "blocking_objects": r.i32(),
+        "blocking_mask": r.i32(),
+    }
+
+
+def _ui_layoutgroup(r: "_UIR", ctx: dict) -> dict:
+    # RectOffset serializes inline as m_Left, m_Right, m_Top, m_Bottom.
+    return {
+        "padding": [r.i32(), r.i32(), r.i32(), r.i32()],
+        "child_alignment": r.i32(),
+    }
+
+
+def _ui_layout_group_hv(r: "_UIR", ctx: dict) -> dict:
+    d = _ui_layoutgroup(r, ctx)
+    d.update({
+        "spacing": r.f32(),
+        "child_force_expand_width": r.boolean(),
+        "child_force_expand_height": r.boolean(),
+        "child_control_width": r.boolean(),
+        "child_control_height": r.boolean(),
+    })
+    return d
+
+
+def _ui_inputfield(r: "_UIR", ctx: dict, char16: bool = True) -> dict:
+    d = _ui_selectable(r, ctx)
+    d["text_component"] = _ui_go(ctx, r.pptr())
+    d["placeholder"] = _ui_go(ctx, r.pptr())
+    d["content_type"] = r.i32()
+    d["input_type"] = r.i32()
+    # m_AsteriskChar (System.Char): serialized width is build-tested below.
+    d["asterisk_char"] = r.u16() if char16 else r.byte()
+    d["keyboard_type"] = r.i32()
+    d["line_type"] = r.i32()
+    d["hide_mobile_input"] = r.boolean()
+    d["character_validation"] = r.i32()
+    d["character_limit"] = r.i32()
+    d["on_end_edit"] = _ui_uevent(r, ctx)
+    d["on_value_changed"] = _ui_uevent(r, ctx)
+    # m_OnValidateInput is a delegate — never serialized.
+    d["caret_color"] = r.color()
+    d["custom_caret_color"] = r.boolean()
+    d["selection_color"] = r.color()
+    d["text"] = r.string()
+    d["caret_blink_rate"] = r.f32()
+    d["caret_width"] = r.i32()
+    d["read_only"] = r.boolean()
+    return d
+
+
+_UI_PARSE = {
+    "Image": lambda r, ctx: _ui_image(r, ctx),
+    "Text": lambda r, ctx: _ui_text(r, ctx),
+    "RawImage": lambda r, ctx: _ui_rawimage(r, ctx),
+    "Button": lambda r, ctx: _ui_button(r, ctx),
+    "Slider": lambda r, ctx: _ui_slider(r, ctx),
+    "LayoutElement": lambda r, ctx: _ui_layoutelement(r, ctx),
+    "Outline": lambda r, ctx: _ui_shadow(r, ctx),
+    "Shadow": lambda r, ctx: _ui_shadow(r, ctx),
+    "Mask": lambda r, ctx: _ui_mask(r, ctx),
+    "CanvasScaler": lambda r, ctx: _ui_canvas_scaler(r, ctx),
+    "GraphicRaycaster": lambda r, ctx: _ui_graphic_raycaster(r, ctx),
+    "HorizontalLayoutGroup": lambda r, ctx: _ui_layout_group_hv(r, ctx),
+    "VerticalLayoutGroup": lambda r, ctx: _ui_layout_group_hv(r, ctx),
+    "InputField": lambda r, ctx: _ui_inputfield(r, ctx, char16=True),
+    "InputField8": lambda r, ctx: _ui_inputfield(r, ctx, char16=False),
+}
+
+
+def parse_ui_payload(cls: str, raw: bytes, ctx: dict) -> dict | None:
+    """Parse a uGUI component's fields after m_Name.
+
+    Tries both candidate offsets (with/without the editor-only
+    m_EditorClassIdentifier string that may or may not ship in player builds)
+    and keeps only parses that consume the payload exactly (<=3 bytes slack).
+    For InputField the System.Char width is build-tested the same way.
+    """
+    short = cls.rsplit(".", 1)[-1]
+    fn = _UI_PARSE.get(short)
+    if fn is None or len(raw) < 36:
+        return None
+    try:
+        name_len = struct.unpack_from("<i", raw, 28)[0]
+    except struct.error:
+        return None
+    if not (0 <= name_len <= 400) or 32 + name_len > len(raw):
+        return None
+    r0 = (32 + name_len + 3) & ~3
+    variants = [fn]
+    if short == "InputField":
+        variants.append(_UI_PARSE["InputField8"])
+    best = None
+    best_mode = None
+    for vfn in variants:
+        for mode in ("a", "b"):
+            r = _UIR(raw, r0)
+            try:
+                if mode == "b":
+                    r.string()  # skip m_EditorClassIdentifier
+                d = vfn(r, ctx)
+            except Exception:
+                continue
+            if 0 <= r.end - r.o <= 3:
+                # Prefer "b" on a tie: with the identifier present both offsets
+                # can land on the same end, and only "b" reads real field bytes.
+                if best is None or mode == "b":
+                    best, best_mode = d, mode
+        if best is not None:
+            break
+    if best is None:
+        return None
+    best["type"] = short
+    best["_mode"] = best_mode
+    return best
+
+
 # --------------------------------------------------------------- scene pieces --
 
 def _renderer_payload(d, sf, index, go_index_of) -> dict:
@@ -766,12 +1213,30 @@ def export_scene(level: str, sf, index: BundleIndex, stats: dict, out_dir: Path)
         "OcclusionArea", "Canvas", "CanvasRenderer", "LightProbeGroup",
     }
     go_component_pids = {p for g in gos.values() for p in g["components"]}
+    ui_ctx: dict = {"sf": sf, "index": index, "comp_to_go": comp_to_go,
+                    "index_of": index_of, "gos": gos, "stats": stats}
+    ui_payloads: dict[int, dict] = {}
     for obj in _iter(sf):
         t = obj.type.name
         if t == "MonoBehaviour":
             info = parse_monobehaviour(obj.get_raw_data(), sf, index)
             if info:
                 mb_names[obj.path_id] = info
+                cls = info.get("class") or ""
+                if cls.startswith("UnityEngine.UI."):
+                    up = parse_ui_payload(cls, obj.get_raw_data(), ui_ctx)
+                    if up is not None:
+                        ui_payloads[obj.path_id] = up
+                        short = cls.rsplit(".", 1)[-1]
+                        ok = stats.setdefault("_ui_ok", {})
+                        ok[short] = ok.get(short, 0) + 1
+                        mh = stats.setdefault("_ui_modes", {})
+                        mode = up.get("_mode", "?")
+                        mh[mode] = mh.get(mode, 0) + 1
+                    else:
+                        short = cls.rsplit(".", 1)[-1]
+                        bad = stats.setdefault("_ui_fail", {})
+                        bad[short] = bad.get(short, 0) + 1
             continue
         if t not in wanted_types or obj.path_id not in go_component_pids:
             continue
@@ -1175,6 +1640,10 @@ def export_scene(level: str, sf, index: BundleIndex, stats: dict, out_dir: Path)
                 info = mb_names[cp]
                 rec.setdefault("scripts", []).append(info["class"])
                 scripts_used[info["class"]] = scripts_used.get(info["class"], 0) + 1
+                up = ui_payloads.get(cp)
+                if up is not None:
+                    up.pop("_mode", None)
+                    rec.setdefault("ui", []).append(up)
             elif comp_types.get(cp) == "AudioSource":
                 pass
         objects.append(rec)
@@ -1968,6 +2437,7 @@ def main() -> int:
         st = data.get("settings") or {}
         n_lm = len((st.get("lightmap") or {}).get("lightmaps") or [])
         n_pr = ((st.get("lightmap") or {}).get("probes") or {}).get("count", 0)
+        n_ui = sum(len(o.get("ui") or []) for o in data.get("objects") or [])
         scene_meta.append({
             "level": level,
             "display_name": data["display_name"],
@@ -1976,11 +2446,12 @@ def main() -> int:
             "root_count": len(data["roots"]),
             "lightmaps": n_lm,
             "light_probes": n_pr,
+            "ui_components": n_ui,
             "scripts": data["scripts_used"],
         })
         print(f"{level}: {data['object_count']} objects, "
               f"display={data['display_name']!r}, manager={data['scene_manager']!r}, "
-              f"lightmaps={n_lm}, probes={n_pr}",
+              f"lightmaps={n_lm}, probes={n_pr}, ui={n_ui}",
               file=sys.stderr)
 
     # animation assets (clips + controllers), with binding paths resolved
@@ -2009,6 +2480,9 @@ def main() -> int:
         "scenes": scene_meta,
         "mesh_references": len(all_meshes),
         "texture_references": len(used_texture_names),
+        "ui_components": sum(stats.get("_ui_ok", {}).values()),
+        "ui_parse_failures": sum(stats.get("_ui_fail", {}).values()),
+        "fonts": len(stats.get("_fonts") or ()),
         "animation_clips": anim_stats.get("clips", 0),
         "animation_controllers": anim_stats.get("controllers", 0),
         "animation_curves": anim_stats.get("curves", 0),
@@ -2028,6 +2502,10 @@ def main() -> int:
             "are exported as 1x1 white placeholders",
             "terrain grass/detail prototypes, painted placement patches and "
             "waving-grass settings are exported to terrains/*.json",
+            "UnityEngine.UI.* component fields (Image/Text/Button/...) are "
+            "exported per object as 'ui' arrays from source-derived layouts "
+            "(uGUI tag 2017.4.16f1); EventSystem/StandaloneInputModule are "
+            "VRChat-owned and not re-created",
         ],
     }
     (args.out_dir / "manifest.json").write_text(_dump(manifest))
@@ -2036,6 +2514,20 @@ def main() -> int:
     if dup_types:
         print(f"duplicate component types routed to extra_* arrays: {', '.join(dup_types)}",
               file=sys.stderr)
+
+    ui_ok = stats.get("_ui_ok") or {}
+    ui_fail = stats.get("_ui_fail") or {}
+    if ui_ok or ui_fail:
+        modes = stats.get("_ui_modes") or {}
+        print(f"uGUI parsed: {sum(ui_ok.values())} components "
+              f"({', '.join(f'{k}={v}' for k, v in sorted(ui_ok.items()))})",
+              file=sys.stderr)
+        if ui_fail:
+            print(f"uGUI FAILED: {sum(ui_fail.values())} "
+                  f"({', '.join(f'{k}={v}' for k, v in sorted(ui_fail.items()))})",
+                  file=sys.stderr)
+        if modes:
+            print(f"uGUI offset modes: {modes}", file=sys.stderr)
 
     if args.meshes:
         out = args.out_dir / "meshes"
@@ -2131,6 +2623,44 @@ def main() -> int:
         print(f"exported {n}/{len(used_texture_names)} textures -> {out}"
               + (f" (failed: {', '.join(fails[:6])})" if fails else ""),
               file=sys.stderr)
+
+        # dynamic-font files referenced by uGUI Text components (m_FontData)
+        fonts_ref: set[str] = set(stats.get("_fonts") or ())
+        if fonts_ref:
+            fdir = args.out_dir / "fonts"
+            fdir.mkdir(exist_ok=True)
+            by_font: dict[str, list] = {}
+            for fname, sf in bundle.files.items():
+                for obj in _iter(sf):
+                    if obj.type.name == "Font":
+                        try:
+                            nm = obj.read_typetree().get("m_Name") or ""
+                        except Exception:
+                            continue
+                        if nm:
+                            by_font.setdefault(nm, []).append(obj)
+            nf = 0
+            fmiss: list[str] = []
+            for nm in sorted(fonts_ref):
+                hits = by_font.get(nm)
+                if not hits:
+                    fmiss.append(nm)
+                    continue
+                try:
+                    fd = hits[0].read_typetree().get("m_FontData") or b""
+                    if isinstance(fd, (list, tuple, bytearray)):
+                        fd = bytes(fd)
+                    if not fd:
+                        fmiss.append(nm)
+                        continue
+                    ext = ".otf" if fd[:4] == b"OTTO" else ".ttf"
+                    (fdir / f"{safe_name(nm)}{ext}").write_bytes(fd)
+                    nf += 1
+                except Exception as e:
+                    print(f"font {nm!r} failed: {e}", file=sys.stderr)
+            print(f"exported {nf}/{len(fonts_ref)} fonts -> {fdir}"
+                  + (f" (missing/empty: {', '.join(fmiss[:6])})" if fmiss else ""),
+                  file=sys.stderr)
 
     if args.audio:
         out = args.out_dir / "audio"

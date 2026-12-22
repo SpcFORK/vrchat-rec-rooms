@@ -16,7 +16,7 @@ Source of the inventory: `scripts` arrays in `export/scenes/*.json`
 
 | group | scripts | instances | verdict |
 |---|---:|---:|---|
-| Unity built-in uGUI (`UnityEngine.UI.*`) | 15 | 2084 | survives natively in VRChat — but **not exported yet** (type-tree-less; layout gap, see tools/README) |
+| Unity built-in uGUI (`UnityEngine.UI.*`) | 15 | 2084 | survives natively in VRChat — **now exported** (2,082 instances as `ui` arrays, source-derived layouts; `EventSystem`/`StandaloneInputModule` log-only since VRChat owns input) |
 | Photon/PUN networking | 8 | 2591 | drop PUN — VRChat networking is `UdonSynced` Udon where sync is needed |
 | Standard-Assets image effects | 9 | 94 | drop — VRChat controls the camera; use VRChat-approved post processing if desired |
 | Rec Room client/platform shell | 38 | 122 | drop — analytics, boot, debug, settings, input managers are app-specific |
@@ -24,7 +24,7 @@ Source of the inventory: `scripts` arrays in `export/scenes/*.json`
 | Gameplay, tools, sports, quest, props | 157 | 10439 | per-subsystem verdicts below — mostly Udon ports, several SDK equivalents |
 | **total** | **231** | **15808** | |
 
-## 1. Unity built-in uGUI — survives, export gap
+## 1. Unity built-in uGUI — survives, now exported
 
 15 scripts / 2084 instances:
 
@@ -34,10 +34,15 @@ UnityEngine.UI.Image, UnityEngine.UI.Text, UnityEngine.UI.LayoutElement, UnityEn
 
 uGUI is a Unity built-in assembly, so VRChat runs it natively (world-space
 Canvas + Text/Image render; **Buttons/Sliders only *function* when driven
-by Udon**). The exporter currently records these as class names only —
-their serialized fields (text, color, sprite, font) ship without type trees
-and are the next export increment (see the uGUI note in
-`tools/README.md`). `Canvas`/`RectTransform` layout *is* exported.
+by Udon**). The exporter now parses the components' serialized fields —
+which ship type-tree-less — using layouts derived from Unity-Technologies/uGUI
+tag `2017.4.16f1` (this build's Unity 2017.4.x UI assembly) and writes them
+per object as `ui` arrays; the SceneBuilder rebuilds Image/Text/Button/…,
+reconstructs sprites from atlas rects and loads the exported `fonts/*.ttf`.
+UnityEvent listeners are exported for reference and must be re-bound via
+Udon (`uGUI listeners (port via Udon)` in the import summary).
+`EventSystem`/`StandaloneInputModule` remain name-only — VRChat owns input.
+`Canvas`/`RectTransform` layout *is* exported.
 
 ## 2. Networking (Photon PUN) — drop, replace with UdonSynced
 

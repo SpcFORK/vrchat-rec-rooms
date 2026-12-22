@@ -33,7 +33,9 @@ Assets/RecRoomRecreation/
    Then copy `work/export/meshes/*.obj` **and `work/export/meshes/*.uv1.json`**
    → `Assets/ImportedMeshes/` (sidecars must sit next to their OBJ — they
    restore lightmap UVs), `work/export/textures/*.png` →
-   `Assets/ImportedTextures/`, `work/export/audio/*` → `Assets/ImportedAudio/`,
+   `Assets/ImportedTextures/`, `work/export/fonts/*.ttf|.otf` →
+   `Assets/ImportedFonts/` (uGUI `Text` components load these instead of the
+   Arial fallback), `work/export/audio/*` → `Assets/ImportedAudio/`,
    and `work/export/terrains/` → keep next to your `scenes/` JSON folder (the
    builder finds `../terrains/<name>.json`). Let Unity import them.
 4. **Import the animations first**: menu **RecRoom → Import Animations…** →
@@ -47,11 +49,14 @@ Assets/RecRoomRecreation/
 5. **Build the room**: menu **RecRoom → Import Scene JSON…** → pick
    `work/export/scenes/level7.json` (the Locker Room hub) etc.
    The builder creates the full hierarchy, meshes, materials, colliders,
-   lights, text, rigidbodies **and applies the exported lighting settings**
+   lights, text, rigidbodies, **rebuilds the uGUI** (Image/Text/Button/Slider/
+   CanvasScaler/LayoutGroups — sprites reconstructed from atlas rects, fonts
+   from `ImportedFonts/`) **and applies the exported lighting settings**
    (skybox, ambient + SH probe, fog, baked lightmaps + UV1 sidecars, light
    bake modes, static-flag heuristic, light-probe positions, occlusion-area
    volumes, terrain heightmaps/splats). It logs which gameplay scripts the
-   original scene used (so you know where to attach the UdonSharp equivalents).
+   original scene used (so you know where to attach the UdonSharp equivalents)
+   plus every exported uGUI event listener you need to re-bind via Udon.
 6. **Lighting follow-up** (details below): run *Window → Rendering →
    Lighting → Generate Lighting* **once** (probes only — lightmaps are already
    assigned), then bake occlusion if the room has `OcclusionArea`s.
@@ -69,7 +74,9 @@ Assets/RecRoomRecreation/
    * Wire world-space UI buttons to the scoreboard's
      `OnJoinGameButtonPress / OnStartGameButtonPress /
      OnSwitchTeamButtonPress / OnSwitchModeButtonPress` — same names as the
-     original `GameScoreboardView` handlers.
+     original `GameScoreboardView` handlers. The scene import log already
+     lists each button and its original method name
+     (`uGUI event: Button … -> …`), so you know exactly what to re-bind.
 8. **Build & Publish** from the SDK control panel.
 
 ## Object checklist (per interactive prop)
@@ -84,6 +91,7 @@ Assets/RecRoomRecreation/
 | teleport region | trigger collider + `RoomTeleporter` (target assigned) |
 | activity poster | `ActivityPortal` (+ optional `VRCPortalMarker` for cross-world links) |
 | scene camera (disabled) | candidate for the descriptor's *Reference Camera* (clip planes / post-fx) |
+| world-space UI | rebuilt automatically from `ui` arrays: `Image`/`Text`/`RawImage` visuals, `Button`/`Slider` states, layout groups, `CanvasScaler` — re-bind `onClick`/`onValueChanged` handlers via Udon (the import log lists every original listener) |
 
 ## Lighting & culling (what the import gives you, what to run once)
 

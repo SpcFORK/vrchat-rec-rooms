@@ -44,12 +44,13 @@ own `UnityLoader.js` (`processDataJob`).
 
 | output | contents |
 |---|---|
-| `scenes/levelNN.json` | full hierarchy per scene: transforms (+ RectTransform layout), mesh/material/texture refs, colliders (incl. **duplicate** colliders as `extra_*` arrays), lights (with **bake mode**), text, rigidbodies, cameras, the extended component set (LODGroup, Animator, SkinnedMeshRenderer bones, ReflectionProbe, WindZone, ParticleSystem(+Renderer), TrailRenderer, Cloth, Terrain, ConfigurableJoint, NavMeshObstacle, AudioLowPassFilter, OcclusionArea, Canvas, LightProbeGroup), resolved gameplay script class names, **plus a `settings` block** (RenderSettings / LightmapSettings / NavMesh) |
+| `scenes/levelNN.json` | full hierarchy per scene: transforms (+ RectTransform layout), mesh/material/texture refs, colliders (incl. **duplicate** colliders as `extra_*` arrays), lights (with **bake mode**), text, rigidbodies, cameras, the extended component set (LODGroup, Animator, SkinnedMeshRenderer bones, ReflectionProbe, WindZone, ParticleSystem(+Renderer), TrailRenderer, Cloth, Terrain, ConfigurableJoint, NavMeshObstacle, AudioLowPassFilter, OcclusionArea, Canvas, LightProbeGroup), **uGUI component fields as per-object `ui` arrays** (2,082 instances — Image/Text/Button/… parsed from source-derived layouts), resolved gameplay script class names, **plus a `settings` block** (RenderSettings / LightmapSettings / NavMesh) |
 | `terrains/<name>.json` | per-TerrainData: size, 513² heightmap (base64 uint16), splat layers, alphamap texture refs, **grass/detail prototypes + painted placement patches + waving-grass params** (`detail` block), terrain tree prototypes/instances |
 | `manifest.json` | room inventory (level → player-facing name), per-scene lightmap/probe counts, **player color space**, export notes |
 | `meshes/*.obj` | OBJ per referenced mesh (Unity left-handed → OBJ: Z mirrored) — 865/866: the one skip (`BoxCollideGuide.112`) carries no vertex data; terrain grass prototypes (`Grass01`, `GrassClump.Baked`) are included |
 | `meshes/*.uv1.json` | **lightmap UV channel (UV1) sidecar** per mesh that has one — lets Unity re-apply baked lightmaps without re-baking |
-| `textures/*.png` | scene material textures **+ lightmaps + terrain splats/alphamaps + skybox textures + reflection-probe cubemaps** (171/171; Cubemaps best-effort). Zero-sized runtime atlases (`Font Texture`) are written as 1×1 white placeholders so materials import cleanly |
+| `textures/*.png` | scene material textures **+ lightmaps + terrain splats/alphamaps + skybox textures + reflection-probe cubemaps + uGUI sprite textures** (186/186; Cubemaps best-effort). Zero-sized runtime atlases (`Font Texture`) are written as 1×1 white placeholders so materials import cleanly |
+| `fonts/*.ttf`, `fonts/*.otf` | embedded font files (`m_FontData`) for every font referenced by a uGUI `Text` — 3/3 (`FuturaT_Bold`, `Futura-T-OT-Bold-Oblique_19061`, `Diggity`); copy into the Unity project so `Text` components load the real face instead of the Arial fallback |
 | `audio/*.wav` | clips referenced by scene `AudioSource`s (best effort) |
 | `animations/clips/*.json` | every `AnimationClip`: decoded curve keys (`[time, value, inTangent, outTangent]` quadruplets) with resolved binding paths (CRC32 → path, resolved against scene **and prefab** hierarchies) — 63 clips / 2,057 curves |
 | `animations/controllers/*.json` | every `AnimatorController` in runtime form: parameters (+defaults), layers, state machines, states, transitions + conditions, blend-tree node graphs, clip tables — 16 controllers |
@@ -84,9 +85,69 @@ A full export of all 21 scenes takes ~1 minute and produces ≈630 MB.
   "textmesh": { "text": "EXIT", "font_size": 1, … },
   "rigidbody": { "mass": 1, "drag": 0, "is_kinematic": false },
   "audiosource": { "clip": "…", "volume": 1, … },
-  "scripts": ["DodgeballManager", "TeleportationPortal", …]   // MonoBehaviours by class name
+  "scripts": ["DodgeballManager", "TeleportationPortal", …],  // MonoBehaviours by class name
+  "ui": [ { …uGUI component… }, … ]                           // see below (1–6 per object)
 }
 ```
+
+### Scene JSON schema (`ui` entries)
+
+`UnityEngine.UI.*` components ship without type trees, so their fields are
+parsed with layouts derived from Unity-Technologies/uGUI **tag
+`2017.4.16f1`** (the UI assembly of this build's Unity 2017.4.x; the
+UnityEvent wire format comes from UnityCsReference 2019.1). Every parse is
+validated by full payload consumption. The `ui` array lists the object's UI
+components in component order; `type` selects the branch:
+
+```jsonc
+{
+  "type": "Image",                     // Image|Text|RawImage|Button|Slider|InputField|
+                                       // Outline|Mask|CanvasScaler|GraphicRaycaster|
+                                       // LayoutElement|HorizontalLayoutGroup|VerticalLayoutGroup
+  "material": "MatName|null", "color": [r,g,b,a], "raycast_target": true,
+  "on_cull": { "type_name": "…", "calls": [ … ] },          // UnityEvent (reference only)
+
+  // Image
+  "sprite": { "texture": "SquareBorder", "rect": [x,y,w,h], "pivot": [x,y],
+              "ppu": 100, "border": [l,r,t,b] },            // null = plain color
+  "image_type": 1, "preserve_aspect": false, "fill_center": true,
+  "fill_method": 4, "fill_amount": 1, "fill_clockwise": true, "fill_origin": 0,
+
+  // Text
+  "font": "FuturaT_Bold", "font_size": 80, "font_style": 0, "best_fit": false,
+  "min_size": 10, "max_size": 40, "alignment": 0, "align_by_geometry": false,
+  "rich_text": true, "horizontal_overflow": 0, "vertical_overflow": 1,
+  "line_spacing": 1, "text": "PLAYER",
+
+  // RawImage          // Slider adds: fill_rect/handle_rect (scene indices),
+  "texture": "…", "uv_rect": [x,y,w,h],  //  direction, min_value, max_value,
+                                          //  whole_numbers, value, on_value_changed
+
+  // Selectable prefix (Button/Slider/InputField)
+  "navigation": { "mode": 0, "select": [up,down,left,right] },   // scene indices, -1 = none
+  "transition": 1, "colors": [18 floats],                        // 4x(Color) + multiplier + fade
+  "sprite_state": [ { sprite }, { sprite }, { sprite } ],        // highlighted/pressed/disabled
+  "anim_triggers": ["Normal","Highlighted","Pressed","Disabled"],
+  "interactable": true, "target_graphic": 47,                    // scene index, -1 = none
+  "on_click": { "type_name": "…", "calls": [                     // Button
+      { "target": 47, "method": "OnStartGameButtonPress", "mode": 1, "state": 2, … } ] },
+
+  // LayoutElement / Outline / Mask / CanvasScaler / GraphicRaycaster / LayoutGroup
+  "ignore_layout": false, "min_width": 0, "layout_priority": 1,
+  "effect_color": [r,g,b,a], "effect_distance": [x,y], "use_graphic_alpha": true,
+  "show_mask_graphic": true,
+  "scale_mode": 0, "reference_resolution": [800,600], "match_width_or_height": 0, …,
+  "ignore_reversed_graphics": true, "blocking_objects": 0, "blocking_mask": -1,
+  "padding": [left,right,top,bottom], "child_alignment": 0, "spacing": 0,
+  "child_force_expand_width": true, "child_control_width": true, …
+}
+```
+
+Scene references (sprites, listeners, fill/handle rects, target graphics) are
+pre-resolved to **indices into `objects[]`** (`-1` = null). UnityEvents are
+exported for reference — editor code cannot rebind them; the SceneBuilder
+logs every persistent call (`uGUI listeners (port via Udon)` in the summary).
+`EventSystem`/`StandaloneInputModule` stay name-only: VRChat owns input.
 
 ### Scene JSON schema (`settings` block)
 
@@ -251,11 +312,12 @@ per the commands in `export-snapshot/README.md`, then commit the parts.
   0x00FFFFFF`), which is why plain CRC lookups missed them. The importer binds
   them as `EditorCurveBinding.FloatCurve(path, typeof(Material), "_TintColor.r")`
   — the same string form Unity writes into `.anim` assets.
-* **uGUI components are not exported yet**: `UnityEngine.UI.Image/Text/Button/
-  Slider/…` (≈1,500 instances) ship without type trees, so only their class
-  names reach the scene JSON; `Canvas`/`RectTransform`/`CanvasRenderer` layout
-  *is* exported. Rebuilding the UI (world-space canvas + uGUI) is the next
-  pipeline increment — see `docs/SCRIPT_ABLATION.md`.
+* **uGUI `EventSystem`/`StandaloneInputModule` are name-only**: VRChat owns
+  input, so those two scripts are logged but never re-created. Every other
+  `UnityEngine.UI.*` component (2,082 instances) *is* exported as `ui` arrays
+  (source-derived layouts — see the schema section above) and rebuilt by the
+  SceneBuilder, including sprite atlases and font files; UnityEvent callbacks
+  are exported as reference and must be re-bound via Udon.
 * **Numeric Animator bindings** (42 curves on hand/camera clips) are exported
   as raw indices and re-imported as humanoid muscle indices
   (`HumanTrait.MuscleName[i]`); curves whose paths don't exist under the
