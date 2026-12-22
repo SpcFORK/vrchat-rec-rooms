@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using UnityEditor;
+using UnityEditor.Animations;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -13,6 +14,11 @@ using UnityEngine.Rendering;
 /// Menu:
 ///   RecRoom &gt; Import Scene JSON...        — build the hierarchy + components
 ///                                             + lighting settings
+///   RecRoom &gt; Import Animations...        — rebuild AnimatorControllers +
+///                                             AnimationClips from
+///                                             animations/*.json (run BEFORE
+///                                             importing scenes so the
+///                                             Animator wiring finds them)
 ///   RecRoom &gt; Add VRC Scene Descriptor     — wires VRChat's descriptor via
 ///                                             reflection (safe without SDK)
 ///   RecRoom &gt; Create Spawn Points          — spawn container + 4 pads
@@ -512,6 +518,147 @@ public static class RecRoomSceneBuilder
     [Serializable] private class AlphamapCfg { public string[] textures; public int resolution = 512; public int base_map_resolution = 1024; public int color_space; }
 
     [Serializable] private class UV1Payload { public int channel; public int count; public float[] uv; }
+
+    // ------------------------------------------------- animations JSON schema --
+
+    // Flat, JsonUtility-safe shapes matching tools/export_bundle.py output
+    // under animations/clips/*.json and animations/controllers/*.json.
+    // Curve keys are flat quadruplets: [time, value, inTangent, outTangent].
+    [Serializable] private class AnimCurve
+    {
+        public int type;            // 4=Transform, 1=GameObject, 23/137=renderer,
+                                    // 95=Animator(muscle idx), 114=MonoBehaviour
+        public int attr_index;      // Transform attr (1 pos, 2 rot, 3 scale, 4 euler) or muscle idx
+        public string attr_name;    // resolved property name (m_IsActive, _TintColor, ...)
+        public long attr_crc;
+        public long path_hash;      // CRC32 of the binding path (0 = root)
+        public string path;         // resolved path relative to the Animator
+        public string[] paths;      // all candidates
+        public int component;       // which curve within the binding (x/y/z/w)
+        public float[] keys;
+    }
+
+    [Serializable] private class ClipData
+    {
+        public int path_id;
+        public string file;
+        public string name;
+        public float sample_rate;
+        public float start_time;
+        public float stop_time;
+        public bool loop;
+        public bool mirror;
+        public float cycle_offset;
+        public int curve_count;
+        public AnimCurve[] curves;
+    }
+
+    [Serializable] private class CParam
+    {
+        public string name;
+        public string type;         // Float | Trigger | Int | Bool
+        public int index;
+        public float default_float;
+        public int default_int;
+        public bool default_bool;
+    }
+
+    [Serializable] private class CLayer
+    {
+        public string name;
+        public int state_machine;
+        public float weight;
+        public int blend;
+        public bool ik;
+        public bool synced;
+    }
+
+    [Serializable] private class ClipRef
+    {
+        public int index;
+        public long path_id;
+        public string file;
+        public string name;
+    }
+
+    [Serializable] private class CondData
+    {
+        public int mode;            // 1 If, 2 IfNot, 3 Greater, 4 Less, 6 Equals, 7 NotEqual
+        public string param;
+        public float threshold;
+    }
+
+    [Serializable] private class TransitionData
+    {
+        public int to;
+        public bool has_exit_time;
+        public float exit_time;
+        public float duration;
+        public float offset;
+        public bool fixed_duration;
+        public int interruption;
+        public bool ordered;
+        public bool can_self;
+        public CondData[] conditions;
+    }
+
+    [Serializable] private class BNode
+    {
+        public int blend_type;
+        public int clip;            // leaf: index into clip_table
+        public int[] children;
+        public float[] thresholds;
+        public float[] positions;   // flat x,y pairs
+        public string[] direct_params;
+        public bool normalized;
+        public float duration;
+        public bool mirror;
+        public float cycle_offset;
+        public string blend_event;
+        public string blend_event_y;
+    }
+
+    [Serializable] private class BTree { public int root; public BNode[] nodes; }
+
+    [Serializable] private class MotionData
+    {
+        public string kind;         // none | clip | tree
+        public int clip;
+        public BTree[] trees;
+    }
+
+    [Serializable] private class StateData
+    {
+        public string name;
+        public float speed;
+        public bool loop;
+        public bool write_default;
+        public float cycle_offset;
+        public bool mirror;
+        public bool ik_on_feet;
+        public string tag;
+        public string speed_param;
+        public MotionData motion;
+        public TransitionData[] transitions;
+    }
+
+    [Serializable] private class SMData
+    {
+        public int default_state;
+        public StateData[] states;
+        public TransitionData[] any_state_transitions;
+        public int selector_state_count;
+    }
+
+    [Serializable] private class ControllerData
+    {
+        public string name;
+        public CParam[] parameters;
+        public CLayer[] layers;
+        public ClipRef[] clip_table;
+        public SMData[] state_machines;
+        public int state_machine_behaviour_count;
+    }
 
     // ------------------------------------------------------------------ menus --
 
@@ -1587,6 +1734,486 @@ public static class RecRoomSceneBuilder
         {
             Debug.LogWarning("[RecRoom] lightmap import tweak failed for " + name + ": " + e.Message);
         }
+    }
+
+    // -------------------------------------------------------------- animations --
+
+    [MenuItem("RecRoom/Import Animations...")]
+    public static void ImportAnimationsMenu()
+    {
+        string path = EditorUtility.OpenFilePanel(
+            "Select any JSON under <export>/animations/clips or .../controllers", "", "json");
+        if (string.IsNullOrEmpty(path)) return;
+        string dir = Path.GetDirectoryName(path);
+        string parent = string.IsNullOrEmpty(dir) ? null : Path.GetDirectoryName(dir);
+        string leaf = string.IsNullOrEmpty(dir) ? "" : Path.GetFileName(dir);
+        string leaf2 = string.IsNullOrEmpty(parent) ? "" : Path.GetFileName(parent);
+        if (!((leaf == "clips" || leaf == "controllers") && leaf2 == "animations"))
+        {
+            EditorUtility.DisplayDialog("RecRoom",
+                "Pick a file inside <export>/animations/clips or <export>/animations/controllers.", "OK");
+            return;
+        }
+        ImportAnimationsFrom(Path.GetDirectoryName(parent));
+    }
+
+    /// <summary>
+    /// Rebuilds AnimationClip assets and AnimatorController assets from the
+    /// exporter's animations/ folder. Curve keys are quadruplets
+    /// [time, value, inTangent, outTangent]; binding paths were resolved
+    /// against the source scene/prefab hierarchies at export time.
+    /// </summary>
+    public static void ImportAnimationsFrom(string exportRoot)
+    {
+        string clipsJsonDir = Path.Combine(exportRoot, "animations", "clips");
+        string ctrlsJsonDir = Path.Combine(exportRoot, "animations", "controllers");
+        if (!Directory.Exists(clipsJsonDir) || !Directory.Exists(ctrlsJsonDir))
+        {
+            EditorUtility.DisplayDialog("RecRoom",
+                "No animations/ folder under:\n" + exportRoot, "OK");
+            return;
+        }
+
+        const string clipOut = "Assets/RecRoomRecreation/Animations/Clips";
+        const string ctrlOut = "Assets/RecRoomRecreation/Animations/Controllers";
+        Directory.CreateDirectory(clipOut);
+        Directory.CreateDirectory(ctrlOut);
+
+        var log = new System.Text.StringBuilder();
+        var clipByPid = new Dictionary<long, AnimationClip>();
+        int nClips = 0, nCtrl = 0;
+
+        foreach (string f in Directory.GetFiles(clipsJsonDir, "*.json"))
+        {
+            ClipData cd;
+            try { cd = JsonUtility.FromJson<ClipData>(File.ReadAllText(f)); }
+            catch (Exception e)
+            {
+                log.Append("  ! bad clip json ").Append(Path.GetFileName(f)).Append(": ")
+                   .Append(e.Message).AppendLine();
+                continue;
+            }
+            if (cd == null || string.IsNullOrEmpty(cd.name)) continue;
+
+            AnimationClip clip = BuildClip(cd, log);
+            if (clip == null)
+            {
+                log.Append("  ! no applicable curves in ").Append(cd.name).AppendLine();
+                continue;
+            }
+            string assetPath = clipOut + "/" + Sanitize(cd.name) + "_" + cd.path_id + ".asset";
+            AssetDatabase.DeleteAsset(assetPath);
+            AssetDatabase.CreateAsset(clip, assetPath);
+            clipByPid[cd.path_id] = clip;
+            nClips++;
+        }
+
+        foreach (string f in Directory.GetFiles(ctrlsJsonDir, "*.json"))
+        {
+            ControllerData jd;
+            try { jd = JsonUtility.FromJson<ControllerData>(File.ReadAllText(f)); }
+            catch (Exception e)
+            {
+                log.Append("  ! bad controller json ").Append(Path.GetFileName(f)).Append(": ")
+                   .Append(e.Message).AppendLine();
+                continue;
+            }
+            if (jd == null || string.IsNullOrEmpty(jd.name)) continue;
+            if (BuildController(jd, clipByPid, ctrlOut, log)) nCtrl++;
+        }
+
+        AssetDatabase.SaveAssets();
+        AssetDatabase.Refresh();
+        Debug.Log("[RecRoom] animations imported: " + nClips + " clips, " + nCtrl
+                  + " controllers -> " + clipOut + "\n" + log);
+    }
+
+    private static AnimationClip BuildClip(ClipData cd, System.Text.StringBuilder log)
+    {
+        if (cd.curves == null || cd.curves.Length == 0) return null;
+
+        var clip = new AnimationClip { frameRate = cd.sample_rate > 0f ? cd.sample_rate : 30f };
+        int applied = 0, skipped = 0;
+        foreach (AnimCurve c in cd.curves)
+        {
+            EditorCurveBinding b;
+            string reason;
+            if (!TryCurveBinding(c, out b, out reason))
+            {
+                skipped++;
+                if (skipped <= 3)
+                    log.Append("    ").Append(cd.name).Append(": skip ").Append(reason).AppendLine();
+                continue;
+            }
+            int n = c.keys != null ? c.keys.Length / 4 : 0;
+            if (n == 0) { skipped++; continue; }
+            var keys = new Keyframe[n];
+            for (int i = 0; i < n; i++)
+                keys[i] = new Keyframe(c.keys[4 * i], c.keys[4 * i + 1],
+                                       c.keys[4 * i + 2], c.keys[4 * i + 3]);
+            AnimationUtility.SetEditorCurve(clip, b, new AnimationCurve(keys));
+            applied++;
+        }
+        if (applied == 0) return null;
+
+        AnimationClipSettings settings = AnimationUtility.GetAnimationClipSettings(clip);
+        settings.loopTime = cd.loop;
+        AnimationUtility.SetAnimationClipSettings(clip, settings);
+        clip.name = cd.name;
+        log.Append("  clip ").Append(cd.name).Append(" (").Append(applied).Append(" curves");
+        if (skipped > 0) log.Append(", ").Append(skipped).Append(" skipped");
+        log.Append(")").AppendLine();
+        return clip;
+    }
+
+    private static string CompLetter(int component, string set)
+    {
+        return component >= 0 && component < set.Length
+            ? set[component].ToString()
+            : set[0].ToString();
+    }
+
+    private static bool TryCurveBinding(AnimCurve c, out EditorCurveBinding b, out string reason)
+    {
+        b = default(EditorCurveBinding);
+        reason = null;
+        string p = c.path ?? "";
+
+        switch (c.type)
+        {
+            case 4: // Transform
+                if (c.path == null && c.path_hash != 0)
+                {
+                    reason = "unresolved path hash " + c.path_hash.ToString("X8");
+                    return false;
+                }
+                switch (c.attr_index)
+                {
+                    case 1:
+                        b = EditorCurveBinding.FloatCurve(p, typeof(Transform),
+                            "localPosition." + CompLetter(c.component, "xyz"));
+                        return true;
+                    case 2:
+                        b = EditorCurveBinding.FloatCurve(p, typeof(Transform),
+                            "localRotation." + CompLetter(c.component, "xyzw"));
+                        return true;
+                    case 3:
+                        b = EditorCurveBinding.FloatCurve(p, typeof(Transform),
+                            "localScale." + CompLetter(c.component, "xyz"));
+                        return true;
+                    case 4:
+                        b = EditorCurveBinding.FloatCurve(p, typeof(Transform),
+                            "localEulerAnglesRaw." + CompLetter(c.component, "xyz"));
+                        return true;
+                    default:
+                        reason = "transform attr " + c.attr_index;
+                        return false;
+                }
+
+            case 1: // GameObject (m_IsActive toggles)
+                b = EditorCurveBinding.FloatCurve(p, typeof(GameObject),
+                    string.IsNullOrEmpty(c.attr_name) ? "m_IsActive" : c.attr_name);
+                return true;
+
+            case 23:   // MeshRenderer material property
+            case 137:  // SkinnedMeshRenderer material property
+                if (string.IsNullOrEmpty(c.attr_name))
+                {
+                    reason = "material property crc " + c.attr_crc.ToString("X8");
+                    return false;
+                }
+                b = EditorCurveBinding.FloatCurve(p, typeof(Material), c.attr_name);
+                return true;
+
+            case 95: // Animator: numeric attribute = humanoid muscle index
+                if (c.attr_index >= 0 && c.attr_index < HumanTrait.MuscleName.Length)
+                {
+                    b = EditorCurveBinding.FloatCurve(p, typeof(Animator),
+                        HumanTrait.MuscleName[c.attr_index]);
+                    return true;
+                }
+                reason = "animator attribute " + c.attr_index;
+                return false;
+
+            case 114: // MonoBehaviour script field — no script type to bind to
+                reason = "MonoBehaviour script curve (original scripts absent)";
+                return false;
+
+            default:
+                reason = "binding type " + c.type;
+                return false;
+        }
+    }
+
+    private static bool BuildController(ControllerData jd, Dictionary<long, AnimationClip> clipByPid,
+                                        string ctrlOut, System.Text.StringBuilder log)
+    {
+        string assetPath = ctrlOut + "/" + Sanitize(jd.name) + ".controller";
+        AssetDatabase.DeleteAsset(assetPath);
+        AnimatorController ctrl = AnimatorController.CreateAnimatorControllerAtPath(assetPath);
+        if (ctrl == null)
+        {
+            log.Append("  ! failed to create controller ").Append(jd.name).AppendLine();
+            return false;
+        }
+        ctrl.name = jd.name;
+
+        var pnames = new HashSet<string>();
+        if (jd.parameters != null)
+        {
+            foreach (CParam p in jd.parameters)
+            {
+                if (string.IsNullOrEmpty(p.name)) continue;
+                AnimatorControllerParameterType t = AnimatorControllerParameterType.Bool;
+                if (p.type == "Float") t = AnimatorControllerParameterType.Float;
+                else if (p.type == "Int") t = AnimatorControllerParameterType.Int;
+                else if (p.type == "Trigger") t = AnimatorControllerParameterType.Trigger;
+                var par = new AnimatorControllerParameter { name = p.name, type = t };
+                par.defaultFloat = p.default_float;
+                par.defaultInt = p.default_int;
+                par.defaultBool = p.default_bool;
+                ctrl.AddParameter(par);
+                pnames.Add(p.name);
+            }
+        }
+
+        // Layers -> state machines (JSON index maps layers onto SMs; layers may
+        // share an SM, in which case the first one wins and later layers reuse it)
+        CLayer[] layers = jd.layers ?? new CLayer[0];
+        var smObjects = new List<AnimatorStateMachine>();
+        AnimatorControllerLayer[] cls = ctrl.layers;
+        for (int li = 0; li < layers.Length; li++)
+        {
+            CLayer L = layers[li];
+            AnimatorControllerLayer cl;
+            if (li < cls.Length)
+            {
+                cl = cls[li];
+            }
+            else
+            {
+                ctrl.AddLayer(string.IsNullOrEmpty(L.name) ? "Layer " + li : L.name);
+                cls = ctrl.layers;
+                cl = cls[cls.Length - 1];
+            }
+            if (cl.stateMachine == null)
+                cl.stateMachine = ctrl.AddStateMachine("State Machine " + li);
+            cl.defaultWeight = L.weight;
+            cl.blendingMode = (AnimatorLayerBlendingMode)L.blend;
+            cl.IKPass = L.ik;
+            if (!string.IsNullOrEmpty(L.name)) cl.name = L.name;
+            smObjects.Add(cl.stateMachine);
+        }
+        ctrl.layers = cls;
+
+        var built = new Dictionary<int, AnimatorStateMachine>();
+        SMData[] sms = jd.state_machines ?? new SMData[0];
+        for (int li = 0; li < layers.Length && li < smObjects.Count; li++)
+        {
+            int smi = layers[li].state_machine;
+            if (smi < 0 || smi >= sms.Length) continue;
+            if (!built.ContainsKey(smi))
+            {
+                built[smi] = smObjects[li];
+            }
+            else if (built[smi] != smObjects[li])
+            {
+                AnimatorControllerLayer[] fix = ctrl.layers;
+                fix[li].stateMachine = built[smi];
+                ctrl.layers = fix;
+                smObjects[li] = built[smi];
+            }
+        }
+        if (layers.Length == 0 && sms.Length > 0)
+        {
+            // no layer metadata — use the default layer for SM 0
+            AnimatorControllerLayer[] fix = ctrl.layers;
+            if (fix.Length == 0) return false;
+            if (fix[0].stateMachine == null) fix[0].stateMachine = ctrl.AddStateMachine("Base Layer");
+            ctrl.layers = fix;
+            built[0] = fix[0].stateMachine;
+        }
+
+        int smBuilt = 0;
+        foreach (KeyValuePair<int, AnimatorStateMachine> kv in built)
+        {
+            if (BuildStateMachine(sms[kv.Key], kv.Value, jd, clipByPid, ctrl, pnames, log))
+                smBuilt++;
+        }
+
+        AssetDatabase.SaveAssets();
+        log.Append("  controller ").Append(jd.name).Append(" (").Append(smBuilt).Append(" state machines)");
+        if (jd.state_machine_behaviour_count > 0)
+            log.Append(", ").Append(jd.state_machine_behaviour_count).Append(" behaviours not imported");
+        if (jd.clip_table != null)
+        {
+            int missing = 0;
+            foreach (ClipRef r in jd.clip_table)
+                if (r.path_id != 0 && !clipByPid.ContainsKey(r.path_id)) missing++;
+            if (missing > 0) log.Append(", ").Append(missing).Append(" clips missing");
+        }
+        log.AppendLine();
+        return true;
+    }
+
+    private static bool BuildStateMachine(SMData smd, AnimatorStateMachine sm, ControllerData jd,
+                                          Dictionary<long, AnimationClip> clipByPid,
+                                          AnimatorController ctrl, HashSet<string> pnames,
+                                          System.Text.StringBuilder log)
+    {
+        if (smd == null || sm == null) return false;
+        var states = new List<AnimatorState>();
+        StateData[] stateDefs = smd.states ?? new StateData[0];
+        foreach (StateData s in stateDefs)
+        {
+            AnimatorState st = sm.AddState(string.IsNullOrEmpty(s.name) ? "State" : s.name);
+            st.speed = s.speed;
+            st.writeDefaultValues = s.write_default;
+            st.cycleOffset = s.cycle_offset;
+            st.mirror = s.mirror;
+            if (!string.IsNullOrEmpty(s.tag))
+            {
+                try { st.tag = s.tag; } catch (Exception) { /* tag not registered */ }
+            }
+            st.motion = ResolveMotion(s.motion, jd, clipByPid, ctrl, log, 0);
+            states.Add(st);
+        }
+
+        for (int i = 0; i < stateDefs.Length && i < states.Count; i++)
+        {
+            TransitionData[] trs = stateDefs[i].transitions;
+            if (trs == null) continue;
+            foreach (TransitionData t in trs)
+                WireTransition(sm, states[i], t, states, pnames, log);
+        }
+        if (smd.any_state_transitions != null)
+        {
+            foreach (TransitionData t in smd.any_state_transitions)
+                WireTransition(sm, null, t, states, pnames, log);
+        }
+
+        if (smd.default_state >= 0 && smd.default_state < states.Count)
+            sm.defaultState = states[smd.default_state];
+        return states.Count > 0;
+    }
+
+    private static void WireTransition(AnimatorStateMachine sm, AnimatorState from, TransitionData t,
+                                       List<AnimatorState> states, HashSet<string> pnames,
+                                       System.Text.StringBuilder log)
+    {
+        if (t == null || t.to < 0 || t.to >= states.Count)
+        {
+            log.Append("    ! transition to invalid state ").Append(t != null ? t.to : -1).AppendLine();
+            return;
+        }
+        AnimatorStateTransition tr = from == null
+            ? sm.AddAnyStateTransition(states[t.to])
+            : from.AddTransition(states[t.to]);
+        tr.hasExitTime = t.has_exit_time;
+        tr.exitTime = t.exit_time;
+        tr.duration = t.duration;
+        tr.offset = t.offset;
+        tr.isFixedDuration = t.fixed_duration;
+        tr.interruptionSource = (TransitionInterruptionSource)t.interruption;
+        tr.orderedInterruption = t.ordered;
+        tr.canTransitionToSelf = t.can_self;
+        if (t.conditions == null) return;
+        foreach (CondData cd in t.conditions)
+        {
+            if (cd.mode < 1 || cd.mode > 7 || cd.mode == 5)
+            {
+                log.Append("    ! unknown condition mode ").Append(cd.mode).AppendLine();
+                continue;
+            }
+            if (string.IsNullOrEmpty(cd.param) || !pnames.Contains(cd.param))
+            {
+                log.Append("    ! condition on missing parameter '").Append(cd.param).AppendLine("'");
+                continue;
+            }
+            tr.AddCondition((AnimatorConditionMode)cd.mode, cd.threshold, cd.param);
+        }
+    }
+
+    private static Motion ResolveMotion(MotionData m, ControllerData jd,
+                                        Dictionary<long, AnimationClip> clipByPid,
+                                        AnimatorController ctrl, System.Text.StringBuilder log,
+                                        int depth)
+    {
+        if (m == null || string.IsNullOrEmpty(m.kind) || m.kind == "none") return null;
+        if (m.kind == "clip")
+            return LoadClipByIndex(m.clip, jd, clipByPid, log);
+        if (m.kind == "tree" && m.trees != null && m.trees.Length > 0)
+        {
+            BTree t = m.trees[0];
+            if (t.nodes == null || t.nodes.Length == 0) return null;
+            int root = t.root >= 0 && t.root < t.nodes.Length ? t.root : 0;
+            return BuildTreeNode(t, root, jd, clipByPid, ctrl, log, depth);
+        }
+        return null;
+    }
+
+    private static Motion BuildTreeNode(BTree t, int idx, ControllerData jd,
+                                        Dictionary<long, AnimationClip> clipByPid,
+                                        AnimatorController ctrl, System.Text.StringBuilder log,
+                                        int depth)
+    {
+        if (depth > 32 || t.nodes == null || idx < 0 || idx >= t.nodes.Length) return null;
+        BNode n = t.nodes[idx];
+        if (n.children == null || n.children.Length == 0)
+            return LoadClipByIndex(n.clip, jd, clipByPid, log);
+
+        var bt = new BlendTree
+        {
+            blendType = (BlendTreeType)n.blend_type,
+            useAutomaticThresholds = false,
+            normalizedBlendValues = n.normalized,
+        };
+        if (!string.IsNullOrEmpty(n.blend_event)) bt.blendParameter = n.blend_event;
+        if (!string.IsNullOrEmpty(n.blend_event_y)) bt.blendParameterY = n.blend_event_y;
+
+        int count = n.children.Length;
+        var kids = new ChildMotion[count];
+        for (int i = 0; i < count; i++)
+        {
+            Motion child = BuildTreeNode(t, n.children[i], jd, clipByPid, ctrl, log, depth + 1);
+            float th = n.thresholds != null && i < n.thresholds.Length ? n.thresholds[i] : 0f;
+            var pos = Vector2.zero;
+            if (n.positions != null && 2 * i + 1 < n.positions.Length)
+                pos = new Vector2(n.positions[2 * i], n.positions[2 * i + 1]);
+            string dp = n.direct_params != null && i < n.direct_params.Length
+                ? n.direct_params[i] : "";
+            kids[i] = new ChildMotion
+            {
+                motion = child,
+                threshold = th,
+                position = pos,
+                directBlendParameter = dp,
+                mirror = n.mirror,
+                duration = n.duration > 0f ? Mathf.Max(1, Mathf.RoundToInt(n.duration)) : 1,
+            };
+        }
+        bt.children = kids;
+        AssetDatabase.AddObjectToAsset(bt, ctrl);
+        EditorUtility.SetDirty(bt);
+        return bt;
+    }
+
+    private static AnimationClip LoadClipByIndex(int idx, ControllerData jd,
+                                                 Dictionary<long, AnimationClip> clipByPid,
+                                                 System.Text.StringBuilder log)
+    {
+        if (jd.clip_table == null || idx < 0 || idx >= jd.clip_table.Length) return null;
+        ClipRef r = jd.clip_table[idx];
+        AnimationClip c;
+        if (clipByPid.TryGetValue(r.path_id, out c)) return c;
+        if (!string.IsNullOrEmpty(r.name))
+        {
+            c = FindAsset<AnimationClip>(r.name, "t:AnimationClip");
+            if (c != null) return c;
+        }
+        log.Append("    ! clip missing: ").Append(r.name)
+           .Append(" (path_id ").Append(r.path_id).AppendLine(")");
+        return null;
     }
 
     private static T FindAsset<T>(string name, string filter) where T : UnityEngine.Object

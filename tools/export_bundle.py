@@ -40,10 +40,13 @@ from __future__ import annotations
 
 import argparse
 import base64
+import io
 import json
 import re
 import struct
 import sys
+import zlib
+from collections import defaultdict
 from pathlib import Path
 
 import UnityPy
@@ -1145,6 +1148,604 @@ def export_mesh_uv1(mesh_obj, dest: Path) -> bool:
         return False
 
 
+# --------------------------------------------------------------------------
+# Animation export (AnimatorControllers + AnimationClips)
+#
+# Player-build AnimationClips store their curves inside m_MuscleClip.m_Clip as
+# three streams (streamed key frames / dense samples / constant values) that
+# index into m_ClipBindingConstant.genericBindings. Bindings carry a CRC32 of
+# the transform path relative to the Animator, or a property name CRC for
+# non-Transform targets. Controllers serialize in runtime form: m_TOS maps
+# hashes to names, m_AnimationClips is the motion table, states/transitions/
+# blend trees are index-based constant arrays. See docs + AssetStudio for the
+# frame layout reference.
+# --------------------------------------------------------------------------
+
+def _crc32(s: str) -> int:
+    return zlib.crc32(s.encode("utf8"))
+
+
+def _binding_curve_count(b: dict) -> int:
+    """Curves a binding occupies (matches AssetStudio's FindBinding walk)."""
+    if b.get("typeID") == 4:  # Transform
+        a = b.get("attribute")
+        if a == 2:      # rotation (quaternion x4)
+            return 4
+        if a in (1, 3, 4):  # position / scale / euler (x3)
+            return 3
+    return 1
+
+
+def _rec_paths(data: dict) -> list[str]:
+    """Full scene-root-relative path for every object record (index-aligned)."""
+    objs = data.get("objects") or []
+    paths = [""] * len(objs)
+    for i, rec in enumerate(objs):
+        name = rec.get("name") or ""
+        p = rec.get("parent", -1)
+        if 0 <= p < len(objs) and paths[p]:
+            paths[i] = paths[p] + "/" + name
+        else:
+            paths[i] = name
+    return paths
+
+
+def _decode_clip(d: dict) -> dict:
+    """Decode one AnimationClip typetree into flat per-curve key lists."""
+    mc = d.get("m_MuscleClip") or {}
+    clip = mc.get("m_Clip") or {}
+    if isinstance(clip, dict) and isinstance(clip.get("data"), dict):
+        clip = clip["data"]
+    streamed = clip.get("m_StreamedClip") or {}
+    dense = clip.get("m_DenseClip") or {}
+    const = clip.get("m_ConstantClip") or {}
+    sdata = list(streamed.get("data") or [])
+    scount = int(streamed.get("curveCount") or 0)
+
+    bindings = (d.get("m_ClipBindingConstant") or {}).get("genericBindings") or []
+    counts = [_binding_curve_count(b) for b in bindings]
+    total = sum(counts)
+
+    def locate(index: int):
+        cur = 0
+        for bi, n in enumerate(counts):
+            if index < cur + n:
+                return bi, index - cur
+            cur += n
+        return None, None
+
+    # global curve index -> keys [t, value, inSlope, outSlope]
+    curves: dict[int, list] = defaultdict(list)
+
+    # -- streamed frames: {float time; int n; n x {int index; float[4] coeff}} --
+    frames: list[tuple[float, list]] = []
+    if sdata:
+        br = io.BytesIO(struct.pack("<%dI" % len(sdata), *sdata))
+        raw = br.getvalue()
+        pos = 0
+        try:
+            while pos < len(raw):
+                t = struct.unpack_from("<f", raw, pos)[0]; pos += 4
+                n = struct.unpack_from("<i", raw, pos)[0]; pos += 4
+                if n < 0 or n > 10000:
+                    raise ValueError("bad key count")
+                keys = []
+                for _ in range(n):
+                    idx = struct.unpack_from("<i", raw, pos)[0]; pos += 4
+                    coeff = struct.unpack_from("<4f", raw, pos); pos += 16
+                    keys.append((idx, list(coeff)))
+                frames.append((t, keys))
+        except (struct.error, ValueError):
+            frames = []  # truncated stream — fall back to what parsed
+
+    def _next_in_slope(pre_coeff, dx, rhs_value, rhs_coeff):
+        # Port of AssetStudio StreamedCurveKey.CalculateNextInSlope.
+        if pre_coeff[0] == 0.0 and pre_coeff[1] == 0.0 and pre_coeff[2] == 0.0:
+            return float("inf")  # stepped
+        dx = max(dx, 0.0001)
+        dy = rhs_value - pre_coeff[3]
+        length = 1.0 / (dx * dx)
+        d1 = pre_coeff[2] * dx
+        d2 = dy + dy + dy - d1 - d1 - pre_coeff[1] / length
+        return d2 / dx
+
+    for fi in range(1, len(frames) - 1):  # skip sentinel frames (0 and last)
+        t, keys = frames[fi]
+        for idx, coeff in keys:
+            value, out_s = coeff[3], coeff[2]
+            in_s = 0.0
+            if fi >= 2:
+                for pj in range(fi - 1, -1, -1):
+                    hit = next((k for k in frames[pj][1] if k[0] == idx), None)
+                    if hit is not None:
+                        in_s = _next_in_slope(hit[1], t - frames[pj][0], value, coeff)
+                        break
+            curves[idx].append([t, value, in_s, out_s])
+
+    # -- dense samples --
+    d_frames = int(dense.get("m_FrameCount") or 0)
+    d_curves = int(dense.get("m_CurveCount") or 0)
+    d_rate = _f(dense.get("m_SampleRate"), 30.0) or 30.0
+    d_begin = _f(dense.get("m_BeginTime"), 0.0)
+    d_samples = list(dense.get("m_SampleArray") or [])
+    for fi in range(d_frames):
+        t = d_begin + fi / d_rate
+        base = fi * d_curves
+        for j in range(d_curves):
+            if base + j < len(d_samples):
+                curves[scount + j].append([t, d_samples[base + j], 0.0, 0.0])
+
+    # -- constant clip: one value per curve, keys at t=0 and t=stopTime --
+    c_data = list(const.get("data") or []) if isinstance(const, dict) else []
+    stop_time = _f(mc.get("m_StopTime"), 0.0)
+    for j in range(len(c_data)):
+        gi = scount + d_curves + j
+        curves[gi].append([0.0, c_data[j], 0.0, 0.0])
+        curves[gi].append([stop_time, c_data[j], 0.0, 0.0])
+
+    # -- assemble flat curve records --
+    out_curves = []
+    for gi in sorted(curves):
+        bi, local = locate(gi)
+        if bi is None:
+            continue
+        b = bindings[bi]
+        tid = int(b.get("typeID") or 0)
+        keys = sorted(curves[gi], key=lambda k: k[0])
+        # drop duplicate times (keep the later key)
+        dedup: list = []
+        for k in keys:
+            if dedup and k[0] == dedup[-1][0]:
+                dedup[-1] = k
+            else:
+                dedup.append(k)
+        flat: list = []
+        for t, v, i_s, o_s in dedup:
+            if i_s == float("inf"):
+                i_s = 1.0e6
+            elif i_s == float("-inf"):
+                i_s = -1.0e6
+            flat.extend([_r(t, 6), _r(v, 5), _r(i_s, 5), _r(o_s, 5)])
+        rec = {
+            "type": tid,
+            "attr_index": -1,
+            "attr_name": "",
+            "attr_crc": 0,
+            "path_hash": int(b.get("path") or 0),
+            "path": None,
+            "paths": [],
+            "component": int(local),
+            "keys": flat,
+        }
+        if tid == 4:
+            rec["attr_index"] = int(b.get("attribute") or 0)
+        elif tid == 95:
+            rec["attr_index"] = int(b.get("attribute") or 0)  # numeric (muscle idx)
+        else:
+            rec["attr_crc"] = int(b.get("attribute") or 0)
+            if tid == 1 and rec["attr_crc"] == _crc32("m_IsActive"):
+                rec["attr_name"] = "m_IsActive"
+            elif rec["attr_crc"] in KNOWN_PROP_NAMES:
+                rec["attr_name"] = KNOWN_PROP_NAMES[rec["attr_crc"]]
+        out_curves.append(rec)
+    return out_curves
+
+
+# Material/renderer property names collected from every shader in the bundle
+# (used to resolve non-Transform binding CRCs at export time).
+KNOWN_PROP_NAMES: dict[int, str] = {}
+
+
+def _collect_shader_props(bundle):
+    for _fname, sf in bundle.files.items():
+        for obj in _iter(sf):
+            if obj.type.name != "Shader":
+                continue
+            try:
+                d = obj.read_typetree()
+                pi = (d.get("m_ParsedForm") or {}).get("m_PropInfo") or {}
+                for p in pi.get("m_Props") or []:
+                    nm = p.get("m_Name")
+                    if nm:
+                        KNOWN_PROP_NAMES.setdefault(_crc32(nm), nm)
+            except Exception:
+                continue
+
+
+def _asset_hierarchy(sf, index) -> tuple[list[str], list[tuple]]:
+    """Transform paths + Animator instances inside a non-level serialized file.
+
+    Clips are authored against prefab source hierarchies (hand rigs, weapon
+    rigs, scoreboard arms), which scene instances may rename or omit — so the
+    asset files are indexed alongside the scenes for binding-path resolution.
+    """
+    gos: dict[int, dict] = {}
+    trs: dict[int, dict] = {}
+    ctypes: dict[int, str] = {}
+    animator_ctrl: dict[int, object] = {}
+    animator_gos: list[int] = []
+    for obj in _iter(sf):
+        t = obj.type.name
+        ctypes[obj.path_id] = t
+        if t == "GameObject":
+            try:
+                d = obj.read_typetree()
+            except Exception:
+                continue
+            comps = []
+            for c in d.get("m_Component") or []:
+                p = c.get("component") if isinstance(c, dict) else None
+                if isinstance(p, dict) and not (p.get("m_FileID") or 0):
+                    comps.append(p.get("m_PathID") or 0)
+            gos[obj.path_id] = {"name": d.get("m_Name") or "", "comps": comps}
+        elif t in ("Transform", "RectTransform"):
+            try:
+                d = obj.read_typetree()
+            except Exception:
+                continue
+            father = d.get("m_Father") or {}
+            trs[obj.path_id] = {"go": None, "father": father.get("m_PathID") or 0}
+        elif t == "Animator":
+            try:
+                d = obj.read_typetree()
+                animator_ctrl[obj.path_id] = d.get("m_Controller")
+            except Exception:
+                pass
+    tr_go: dict[int, int] = {}
+    for gpid, g in gos.items():
+        for c in g["comps"]:
+            if c in trs:
+                trs[c]["go"] = gpid
+                tr_go[c] = gpid
+                if c in animator_ctrl:
+                    animator_gos.append(gpid)
+
+    def full_path(tr_pid: int) -> str:
+        segs: list[str] = []
+        cur, guard = tr_pid, 0
+        while cur and cur in trs and guard < 64:
+            g = trs[cur].get("go")
+            segs.append(gos[g]["name"] if g in gos else "?")
+            cur = trs[cur]["father"]
+            guard += 1
+        return "/".join(reversed(segs))
+
+    paths = [p for p in (full_path(tp) for tp in trs) if p]
+    go_path = {}
+    for tp, trec in trs.items():
+        if trec["go"] is not None:
+            go_path[trec["go"]] = full_path(tp)
+    insts: list[tuple] = []
+    for gpid in animator_gos:
+        an = None
+        for c in gos[gpid]["comps"]:
+            if c not in animator_ctrl:
+                continue
+            key = index.resolve(sf, animator_ctrl[c])
+            nm = index.name_of(key) if key else None
+            if nm:
+                an = nm
+            break
+        if an and gpid in go_path:
+            insts.append((an, go_path[gpid], paths))
+    return paths, insts
+
+
+def _build_rel_index(anim_insts: list) -> dict[int, list[str]]:
+    """crc32(relative path) -> distinct relative paths, across all Animator
+    instances in the exported scenes (built once; lookups are O(1))."""
+    rel_index: dict[int, list[str]] = defaultdict(list)
+    for _ctrl, at, all_paths in anim_insts:
+        for tp in all_paths:
+            if tp == at:
+                rel = ""
+            elif at and tp.startswith(at + "/"):
+                rel = tp[len(at) + 1:]
+            else:
+                continue
+            h = _crc32(rel)
+            if rel not in rel_index[h]:
+                rel_index[h].append(rel)
+    return rel_index
+
+
+def _resolve_paths(path_hash: int, suffix_map: dict, rel_index: dict) -> tuple[str | None, list[str]]:
+    """Candidate binding paths: exact relative-to-animator matches first."""
+    if not path_hash:
+        return "", [""]
+    cands: list[str] = list(rel_index.get(path_hash, ()))
+    if not cands:
+        for s in sorted(suffix_map.get(path_hash, ())):
+            if s not in cands:
+                cands.append(s)
+    if not cands:
+        return None, []
+    return cands[0], cands
+
+
+def export_animations(bundle, index, anim_insts, suffix_map, out_dir: Path, stats: dict) -> dict:
+    """Write animations/clips/*.json and animations/controllers/*.json."""
+    clip_objs: dict[tuple, object] = {}
+    ctrl_objs: list[tuple] = []
+    for fname, sf in bundle.files.items():
+        for obj in _iter(sf):
+            t = obj.type.name
+            if t == "AnimationClip":
+                clip_objs[(fname, obj.path_id)] = obj
+            elif t == "AnimatorController":
+                ctrl_objs.append((fname, obj))
+    if not ctrl_objs and not clip_objs:
+        return {"clips": 0, "controllers": 0, "curves": 0}
+
+    clip_names: dict[tuple, str] = {}
+    for key, obj in clip_objs.items():
+        try:
+            clip_names[key] = obj.read_typetree().get("m_Name") or ""
+        except Exception:
+            clip_names[key] = ""
+
+    clips_dir = out_dir / "animations" / "clips"
+    ctrls_dir = out_dir / "animations" / "controllers"
+    clips_dir.mkdir(parents=True, exist_ok=True)
+    ctrls_dir.mkdir(parents=True, exist_ok=True)
+
+    # Prefab/asset hierarchies: clips are authored against prefab source roots
+    # (weapon rigs, hand rigs, scoreboard arms) that scene instances may rename
+    # or prune — index those paths and Animator instances as well.
+    for fname, sf in bundle.files.items():
+        if re.fullmatch(r"level\d+", fname) or fname == "globalgamemanagers":
+            continue
+        try:
+            a_paths, a_insts = _asset_hierarchy(sf, index)
+        except Exception as e:
+            print(f"asset hierarchy index {fname} failed: {e}", file=sys.stderr)
+            continue
+        for p in a_paths:
+            segs = p.split("/")
+            for i in range(len(segs)):
+                suffix = "/".join(segs[i:])
+                suffix_map[_crc32(suffix)].add(suffix)
+        anim_insts = anim_insts + a_insts
+    rel_index = _build_rel_index(anim_insts)
+
+    # -- controllers first (they define the clip tables) --
+    controller_jsons = []
+    for fname, obj in ctrl_objs:
+        sf = bundle.files[fname]
+        try:
+            d = obj.read_typetree()
+        except Exception as e:
+            print(f"controller {obj.path_id} unreadable: {e}", file=sys.stderr)
+            continue
+        controller_jsons.append(_export_controller(d, sf, index, clip_names))
+
+    # -- clips (decoded curves + path candidates) --
+    n_clips = 0
+    n_curves = 0
+    skipped = 0
+    for (fname, pid), obj in sorted(clip_objs.items(), key=lambda kv: (clip_names.get(kv[0], ""), kv[0][1])):
+        try:
+            d = obj.read_typetree()
+        except Exception as e:
+            print(f"clip {pid} unreadable: {e}", file=sys.stderr)
+            skipped += 1
+            continue
+        try:
+            curves = _decode_clip(d)
+        except Exception as e:
+            print(f"clip {d.get('m_Name')!r} ({pid}) decode failed: {e}", file=sys.stderr)
+            skipped += 1
+            continue
+        for c in curves:
+            primary, cands = _resolve_paths(c["path_hash"], suffix_map, rel_index)
+            c["path"] = primary
+            c["paths"] = cands
+            if c["path"] is None and c["type"] in (1, 4, 23, 137):
+                stats.setdefault("_unresolved_anim_paths", set()).add(c["path_hash"])
+        mc = d.get("m_MuscleClip") or {}
+        payload = {
+            "path_id": pid,
+            "file": fname,
+            "name": d.get("m_Name") or "",
+            "sample_rate": _f(d.get("m_SampleRate"), 30.0),
+            "start_time": _f(mc.get("m_StartTime"), 0.0),
+            "stop_time": _f(mc.get("m_StopTime"), 0.0),
+            "loop": bool(mc.get("m_LoopTime")),
+            "mirror": bool(mc.get("m_Mirror")),
+            "cycle_offset": _f(mc.get("m_CycleOffset"), 0.0),
+            "curve_count": len(curves),
+            "curves": curves,
+        }
+        (clips_dir / f"{safe_name(payload['name'])}_{pid}.json").write_text(_dump(payload))
+        n_clips += 1
+        n_curves += len(curves)
+
+    for cj in controller_jsons:
+        (ctrls_dir / f"{safe_name(cj['name'])}.json").write_text(_dump(cj))
+
+    unresolved = stats.get("_unresolved_anim_paths") or set()
+    if unresolved:
+        print(f"animation path hashes unresolved: {len(unresolved)}", file=sys.stderr)
+    print(f"exported {n_clips} clips ({n_curves} curves) + {len(controller_jsons)} controllers"
+          + (f", skipped {skipped}" if skipped else ""), file=sys.stderr)
+    return {"clips": n_clips, "controllers": len(controller_jsons), "curves": n_curves,
+            "skipped": skipped, "unresolved_paths": len(unresolved)}
+
+
+PARAM_TYPES = {1: "Float", 2: "Trigger", 3: "Int", 4: "Bool"}
+
+
+def _export_transition(td: dict, tos: dict) -> dict:
+    t = td.get("data", td)
+    conds = []
+    for cd in t.get("m_ConditionConstantArray") or []:
+        c = cd.get("data", cd)
+        eid = int(c.get("m_EventID") or 0)
+        conds.append({
+            "mode": int(c.get("m_ConditionMode") or 0),
+            "param": tos.get(eid, ""),
+            "threshold": _f(c.get("m_EventThreshold"), 0.0),
+        })
+    return {
+        "to": int(t.get("m_DestinationState") or 0),
+        "has_exit_time": bool(t.get("m_HasExitTime")),
+        "exit_time": _f(t.get("m_ExitTime"), 0.0),
+        "duration": _f(t.get("m_TransitionDuration"), 0.0),
+        "offset": _f(t.get("m_TransitionOffset"), 0.0),
+        "fixed_duration": bool(t.get("m_HasFixedDuration")),
+        "interruption": int(t.get("m_InterruptionSource") or 0),
+        "ordered": bool(t.get("m_OrderedInterruption", True)),
+        "can_self": bool(t.get("m_CanTransitionToSelf", True)),
+        "conditions": conds,
+    }
+
+
+def _export_motion(trees: list, tos: dict) -> dict:
+    """State motion: single-clip fast path, else the full node graph."""
+    if not trees:
+        return {"kind": "none"}
+    if len(trees) == 1:
+        nodes = [n.get("data", n) for n in trees[0].get("m_NodeArray") or []]
+        if len(nodes) == 1 and not nodes[0].get("m_ChildIndices"):
+            cid = int(nodes[0].get("m_ClipID", -1))
+            if 0 <= cid < 0xFFFFFFFF and cid >= 0:
+                return {"kind": "clip", "clip": cid, "trees": []}
+    out_trees = []
+    for tr in trees:
+        nodes_raw = [n.get("data", n) for n in tr.get("m_NodeArray") or []]
+        nodes = []
+        referenced: set[int] = set()
+        for i, n in enumerate(nodes_raw):
+            children = [int(c) for c in n.get("m_ChildIndices") or []]
+            referenced.update(children)
+            cid = int(n.get("m_ClipID", -1))
+            b1 = ((n.get("m_Blend1dData") or {}).get("data") or {})
+            b2 = ((n.get("m_Blend2dData") or {}).get("data") or {})
+            bd = ((n.get("m_BlendDirectData") or {}).get("data") or {})
+            thresholds = [_f(x, 0.0) for x in (b1.get("m_ChildThresholdArray") or [])]
+            positions: list[float] = []
+            for p in b2.get("m_ChildPositionArray") or []:
+                positions.extend([_f(p.get("x"), 0.0), _f(p.get("y"), 0.0)])
+            direct = [tos.get(int(x), "") for x in (bd.get("m_ChildBlendEventIDArray") or [])]
+            nodes.append({
+                "blend_type": int(n.get("m_BlendType") or 0),
+                "clip": cid if 0 <= cid < 0xFFFFFFFF else -1,
+                "children": children,
+                "thresholds": thresholds,
+                "positions": positions,
+                "direct_params": direct,
+                "normalized": bool(bd.get("m_NormalizedBlendValues")),
+                "duration": _f(n.get("m_Duration"), 1.0),
+                "mirror": bool(n.get("m_Mirror")),
+                "cycle_offset": _f(n.get("m_CycleOffset"), 0.0),
+                "blend_event": tos.get(int(n.get("m_BlendEventID") or 0), ""),
+                "blend_event_y": tos.get(int(n.get("m_BlendEventYID") or 0), ""),
+            })
+        roots = [i for i in range(len(nodes)) if i not in referenced]
+        out_trees.append({"root": roots[0] if roots else 0, "nodes": nodes})
+    return {"kind": "tree", "clip": -1, "trees": out_trees}
+
+
+def _export_controller(d: dict, sf, index, clip_names: dict) -> dict:
+    tos = {a: b for a, b in d.get("m_TOS") or []}
+    c = d.get("m_Controller") or {}
+
+    defaults = (c.get("m_DefaultValues") or {}).get("data") or {}
+    fv = defaults.get("m_FloatValues") or []
+    iv = defaults.get("m_IntValues") or []
+    bv = defaults.get("m_BoolValues") or []
+    params = []
+    for v in ((c.get("m_Values") or {}).get("data") or {}).get("m_ValueArray") or []:
+        idx = int(v.get("m_Index") or 0)
+        typ = int(v.get("m_Type") or 0)
+        p = {
+            "name": tos.get(int(v.get("m_ID") or 0), ""),
+            "type": PARAM_TYPES.get(typ, "Bool"),
+            "index": idx,
+            "default_float": 0.0,
+            "default_int": 0,
+            "default_bool": False,
+        }
+        if typ == 1 and idx < len(fv):
+            p["default_float"] = _f(fv[idx])
+        elif typ == 3 and idx < len(iv):
+            p["default_int"] = int(iv[idx])
+        elif typ in (2, 4) and idx < len(bv):
+            p["default_bool"] = bool(bv[idx])
+        params.append(p)
+
+    layers = []
+    for ld0 in c.get("m_LayerArray") or []:
+        ld = ld0.get("data", ld0)
+        layers.append({
+            "name": tos.get(int(ld.get("m_Binding") or 0), ""),
+            "state_machine": int(ld.get("m_StateMachineIndex") or 0),
+            "weight": _f(ld.get("m_DefaultWeight"), 0.0),
+            "blend": int(ld.get("(int&)m_LayerBlendingMode") or 0),
+            "ik": bool(ld.get("m_IKPass")),
+            "synced": bool(ld.get("m_SyncedLayerAffectsTiming")),
+        })
+
+    clip_table = []
+    for i, pptr in enumerate(d.get("m_AnimationClips") or []):
+        key = index.resolve(sf, pptr)
+        clip_table.append({
+            "index": i,
+            "path_id": key[1] if key else 0,
+            "file": key[0] if key else "",
+            "name": clip_names.get(key, "") if key else "",
+        })
+
+    state_machines = []
+    for smd0 in c.get("m_StateMachineArray") or []:
+        sm = smd0.get("data", smd0)
+        states = []
+        name_ids = []
+        for std0 in sm.get("m_StateConstantArray") or []:
+            st = std0.get("data", std0)
+            name_ids.append(int(st.get("m_NameID") or 0))
+            trees = [t.get("data", t) for t in st.get("m_BlendTreeConstantArray") or []]
+            states.append({
+                "name": tos.get(int(st.get("m_NameID") or 0), ""),
+                "speed": _f(st.get("m_Speed"), 1.0),
+                "loop": bool(st.get("m_Loop")),
+                "write_default": bool(st.get("m_WriteDefaultValues", True)),
+                "cycle_offset": _f(st.get("m_CycleOffset"), 0.0),
+                "mirror": bool(st.get("m_Mirror")),
+                "ik_on_feet": bool(st.get("m_IKOnFeet")),
+                "tag": tos.get(int(st.get("m_TagID") or 0), ""),
+                "speed_param": tos.get(int(st.get("m_SpeedParamID") or 0), ""),
+                "motion": _export_motion(trees, tos),
+                "transitions": [_export_transition(t, tos)
+                                for t in st.get("m_TransitionConstantArray") or []],
+            })
+        ds = sm.get("m_DefaultState", 0)
+        if isinstance(ds, int) and 0 <= ds < len(states):
+            default_state = ds
+        elif isinstance(ds, int) and ds in name_ids:
+            default_state = name_ids.index(ds)
+        else:
+            default_state = 0
+        selectors = sm.get("m_SelectorStateConstantArray") or []
+        state_machines.append({
+            "default_state": default_state,
+            "states": states,
+            "any_state_transitions": [_export_transition(t, tos)
+                                      for t in sm.get("m_AnyStateTransitionConstantArray") or []],
+            "selector_state_count": len(selectors),
+        })
+
+    behaviours = d.get("m_StateMachineBehaviours") or []
+    return {
+        "name": d.get("m_Name") or "",
+        "parameters": params,
+        "layers": layers,
+        "clip_table": clip_table,
+        "state_machines": state_machines,
+        "state_machine_behaviour_count": len(behaviours),
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("bundle", type=Path, help="data.unity3d (UnityFS bundle)")
@@ -1178,6 +1779,8 @@ def main() -> int:
     all_meshes: dict[str, int] = {}
     used_texture_names: set[str] = set()
     color_space = None
+    all_paths: list[str] = []          # every transform path across scenes
+    anim_insts: list[tuple] = []       # (controller name, animator path, scene paths)
 
     # player color space (Linear for VRChat worlds)
     gg = bundle.files.get("globalgamemanagers")
@@ -1194,6 +1797,14 @@ def main() -> int:
         data = export_scene(level, bundle.files[level], index, stats, args.out_dir)
         for m, c in data.pop("meshes_used").items():
             all_meshes[m] = all_meshes.get(m, 0) + c
+        scene_paths = _rec_paths(data)
+        all_paths.extend(p for p in scene_paths if p)
+        for i, rec in enumerate(data.get("objects") or []):
+            an = rec.get("animator")
+            if isinstance(an, dict) and an.get("controller"):
+                anim_insts.append((an["controller"],
+                                   scene_paths[i] if i < len(scene_paths) else "",
+                                   scene_paths))
         for _src, tex in stats["_textures"]:
             used_texture_names.add(tex)
         (scenes_dir / f"{level}.json").write_text(_dump(data))
@@ -1215,6 +1826,17 @@ def main() -> int:
               f"lightmaps={n_lm}, probes={n_pr}",
               file=sys.stderr)
 
+    # animation assets (clips + controllers), with binding paths resolved
+    # against the exported scene hierarchies
+    suffix_map: dict[int, set] = defaultdict(set)
+    for p in all_paths:
+        segs = p.split("/")
+        for i in range(len(segs)):
+            suffix = "/".join(segs[i:])
+            suffix_map[_crc32(suffix)].add(suffix)
+    _collect_shader_props(bundle)
+    anim_stats = export_animations(bundle, index, anim_insts, suffix_map, args.out_dir, stats)
+
     manifest = {
         "bundle": args.bundle.name,
         "unity_version": getattr(bundle, "version_engine", None) or getattr(bundle, "version", None),
@@ -1223,6 +1845,10 @@ def main() -> int:
         "scenes": scene_meta,
         "mesh_references": len(all_meshes),
         "texture_references": len(used_texture_names),
+        "animation_clips": anim_stats.get("clips", 0),
+        "animation_controllers": anim_stats.get("controllers", 0),
+        "animation_curves": anim_stats.get("curves", 0),
+        "animation_unresolved_paths": anim_stats.get("unresolved_paths", 0),
         "notes": [
             "static flags (m_StaticEditorFlags) are editor-only and absent from "
             "the player build — SceneBuilder applies heuristic static flags",
@@ -1230,6 +1856,9 @@ def main() -> int:
             "occlusion using exported OcclusionArea volumes",
             "light probe SH coefficients exported for reference; re-bake "
             "probes after import (positions are exported and re-applied)",
+            "animation clips/controllers exported to animations/ — MonoBehaviour-"
+            "targeted clip curves (emote/menu-icon scripts) cannot be re-imported "
+            "without the original scripts and are logged by the importer",
         ],
     }
     (args.out_dir / "manifest.json").write_text(_dump(manifest))

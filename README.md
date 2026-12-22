@@ -11,7 +11,8 @@ bins/  ──rebuild──►  public.data.unityweb  ──extract──►  dat
                      ▼                                         ▼
               docs/RESEARCH.md                          tools/export_bundle.py
               (21 rooms, gameplay,                      scenes/*.json + OBJ/PNG/WAV
-               networking, assets)                             │
+               networking, assets)                        + animation JSON (63 clips,
+                                                           16 controllers)    │
                                                                ▼
                                         vrchat-world/ (UdonSharp gameplay +
                                         Unity SceneBuilder editor tooling)

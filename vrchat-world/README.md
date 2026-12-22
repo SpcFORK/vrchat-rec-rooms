@@ -36,7 +36,15 @@ Assets/RecRoomRecreation/
    `Assets/ImportedTextures/`, `work/export/audio/*` → `Assets/ImportedAudio/`,
    and `work/export/terrains/` → keep next to your `scenes/` JSON folder (the
    builder finds `../terrains/<name>.json`). Let Unity import them.
-4. **Build the room**: menu **RecRoom → Import Scene JSON…** → pick
+4. **Import the animations first**: menu **RecRoom → Import Animations…** →
+   pick any file under `work/export/animations/clips/` (or `controllers/`).
+   This rebuilds all 63 AnimationClips (decoded from the build's streamed
+   muscle-clip data, binding paths resolved against scene + prefab
+   hierarchies) and all 16 AnimatorControllers (parameters, layers, states,
+   transitions, blend trees) into
+   `Assets/RecRoomRecreation/Animations/`. Run it **before** the scene import
+   below so the Animator components find their controllers.
+5. **Build the room**: menu **RecRoom → Import Scene JSON…** → pick
    `work/export/scenes/level7.json` (the Locker Room hub) etc.
    The builder creates the full hierarchy, meshes, materials, colliders,
    lights, text, rigidbodies **and applies the exported lighting settings**
@@ -44,10 +52,10 @@ Assets/RecRoomRecreation/
    bake modes, static-flag heuristic, light-probe positions, occlusion-area
    volumes, terrain heightmaps/splats). It logs which gameplay scripts the
    original scene used (so you know where to attach the UdonSharp equivalents).
-5. **Lighting follow-up** (details below): run *Window → Rendering →
+6. **Lighting follow-up** (details below): run *Window → Rendering →
    Lighting → Generate Lighting* **once** (probes only — lightmaps are already
    assigned), then bake occlusion if the room has `OcclusionArea`s.
-6. **Wire the VRChat side**:
+7. **Wire the VRChat side**:
    * **RecRoom → Add VRC Scene Descriptor**, assign the spawn points
      (**RecRoom → Create Spawn Points**), set locomotion to **Teleport**
      (matches Rec Room's original comfort mode); set Respawn Height and
@@ -62,7 +70,7 @@ Assets/RecRoomRecreation/
      `OnJoinGameButtonPress / OnStartGameButtonPress /
      OnSwitchTeamButtonPress / OnSwitchModeButtonPress` — same names as the
      original `GameScoreboardView` handlers.
-7. **Build & Publish** from the SDK control panel.
+8. **Build & Publish** from the SDK control panel.
 
 ## Object checklist (per interactive prop)
 
