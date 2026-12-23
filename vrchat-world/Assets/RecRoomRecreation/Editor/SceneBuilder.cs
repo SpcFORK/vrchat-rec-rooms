@@ -5,6 +5,7 @@ using UnityEditor;
 using UnityEditor.Animations;
 using UnityEngine;
 using UnityEngine.Rendering;
+using UnityEngine.UI;
 
 /// <summary>
 /// Rebuilds a Rec Room scene inside Unity from the JSON produced by
@@ -37,6 +38,12 @@ using UnityEngine.Rendering;
 ///     Cloth, Terrain (heightmaps/splats/alphamaps), ConfigurableJoint,
 ///     NavMeshObstacle, AudioLowPassFilter, OcclusionArea, Canvas +
 ///     RectTransform layout, LightProbeGroup.
+///   * uGUI: Image/Text/RawImage/Button/Slider/InputField/Outline/Mask/
+///     CanvasScaler/GraphicRaycaster/LayoutElement/LayoutGroups rebuilt from
+///     the `ui` arrays (fields parsed by the exporter from source-derived
+///     layouts); sprites are recreated from atlas rect/pivot/ppu/border and
+///     Text fonts load from the exported fonts/. UnityEvent listeners are
+///     logged for manual/Udon re-binding — editor code cannot rebind them.
 ///   * UV1 sidecars restore lightmap UVs on imported meshes.
 ///
 /// Gameplay MonoBehaviours are logged — attach the UdonSharp scripts from
@@ -208,6 +215,9 @@ public static class RecRoomSceneBuilder
         public MeshC[] extra_meshcollider;
         public AudioD[] extra_audiosource;
         public string[] scripts;
+        // uGUI components (Image/Text/Button/...) rebuilt by ApplyUi — field
+        // layouts derived from uGUI tag 2017.4.16f1 by the exporter.
+        public UiC[] ui;
         public ExtraF[] extra;
     }
 
@@ -218,6 +228,158 @@ public static class RecRoomSceneBuilder
         public float[] anchored_position;
         public float[] size_delta;
         public float[] pivot;
+    }
+
+    // ------------------------------------------------------------------ uGUI --
+
+    /// <summary>UnityEvent persistent calls (exported for reference; not
+    /// rebindable in editor code — port handlers via Udon).</summary>
+    [Serializable] private class UeC
+    {
+        public string type_name;
+        public CallC[] calls;
+    }
+
+    [Serializable] private class CallC
+    {
+        public int target = -1;
+        public string method;
+        public int mode;
+        public int arg_object = -1;
+        public string arg_type;
+        public int arg_int;
+        public float arg_float;
+        public string arg_string;
+        public bool arg_bool;
+        public int state;
+    }
+
+    [Serializable] private class SprC
+    {
+        public string texture;
+        public float[] rect;     // x, y, w, h (texture space)
+        public float[] pivot;    // x, y
+        public float ppu = 100f;
+        public float[] border;   // l, r, t, b (sliced)
+    }
+
+    [Serializable] private class NavC
+    {
+        public int mode;
+        public int[] select;     // up, down, left, right -> scene indices (-1 = none)
+    }
+
+    /// <summary>Flat union of every uGUI component field the exporter emits
+    /// (JsonUtility ignores absent keys; each branch reads only its own).</summary>
+    [Serializable] private class UiC
+    {
+        public string type;
+        // Graphic + MaskableGraphic prefix (Image/Text/RawImage)
+        public string material;
+        public float[] color;
+        public bool raycast_target;
+        public UeC on_cull;
+        // Image
+        public SprC sprite;
+        public int image_type;
+        public bool preserve_aspect;
+        public bool fill_center;
+        public int fill_method;
+        public float fill_amount = 1f;
+        public bool fill_clockwise;
+        public int fill_origin;
+        // Text
+        public string font;
+        public int font_size;
+        public int font_style;
+        public bool best_fit;
+        public int min_size;
+        public int max_size;
+        public int alignment;
+        public bool align_by_geometry;
+        public bool rich_text;
+        public int horizontal_overflow;
+        public int vertical_overflow;
+        public float line_spacing = 1f;
+        public string text;
+        // RawImage
+        public string texture;
+        public float[] uv_rect;
+        // Selectable prefix (Button/Slider/InputField)
+        public NavC navigation;
+        public int transition;
+        public float[] colors;          // 4x(Color) + multiplier, fade = 18 floats
+        public SprC[] sprite_state;     // highlighted, pressed, disabled
+        public string[] anim_triggers;  // normal, highlighted, pressed, disabled
+        public bool interactable = true;
+        public int target_graphic = -1;
+        // Button
+        public UeC on_click;
+        // Slider
+        public int fill_rect = -1;
+        public int handle_rect = -1;
+        public int direction;
+        public float min_value;
+        public float max_value = 1f;
+        public bool whole_numbers;
+        public float value;
+        public UeC on_value_changed;
+        // LayoutElement
+        public bool ignore_layout;
+        public float min_width;
+        public float min_height;
+        public float preferred_width;
+        public float preferred_height;
+        public float flexible_width;
+        public float flexible_height;
+        public int layout_priority;
+        // Shadow / Outline
+        public float[] effect_color;
+        public float[] effect_distance;
+        public bool use_graphic_alpha = true;
+        // Mask
+        public bool show_mask_graphic = true;
+        // CanvasScaler
+        public int scale_mode;
+        public float reference_pixels_per_unit = 100f;
+        public float scale_factor = 1f;
+        public float[] reference_resolution;
+        public int screen_match_mode;
+        public float match_width_or_height;
+        public int physical_unit;
+        public float fallback_screen_dpi = 96f;
+        public float default_sprite_dpi = 96f;
+        public float dynamic_pixels_per_unit = 1f;
+        // GraphicRaycaster
+        public bool ignore_reversed_graphics = true;
+        public int blocking_objects;
+        public int blocking_mask;
+        // LayoutGroup (Horizontal/Vertical)
+        public int[] padding;           // left, right, top, bottom
+        public int child_alignment;
+        public float spacing;
+        public bool child_force_expand_width = true;
+        public bool child_force_expand_height = true;
+        public bool child_control_width = true;
+        public bool child_control_height = true;
+        // InputField
+        public int text_component = -1;
+        public int placeholder = -1;
+        public int content_type;
+        public int input_type;
+        public int asterisk_char;
+        public int keyboard_type;
+        public int line_type;
+        public bool hide_mobile_input;
+        public int character_validation;
+        public int character_limit;
+        public UeC on_end_edit;
+        public float[] caret_color;
+        public bool custom_caret_color;
+        public float[] selection_color;
+        public float caret_blink_rate = 0.85f;
+        public int caret_width = 1;
+        public bool read_only;
     }
 
     [Serializable] private class MeshF { public string type; public string mesh; }
@@ -512,10 +674,44 @@ public static class RecRoomSceneBuilder
         public SplatEntry[] splats;
         public AlphamapCfg alphamap;
         public int tree_instance_count;
-        public string detail_note;
+        public TreeProto[] tree_prototypes;
+        public DetailPayload detail;
     }
     [Serializable] private class SplatEntry { public string texture; public string normal_map; public float[] tile_size; public float[] tile_offset; public float smoothness; }
     [Serializable] private class AlphamapCfg { public string[] textures; public int resolution = 512; public int base_map_resolution = 1024; public int color_space; }
+    [Serializable] private class TreeProto { public string name; }
+
+    // Grass/detail (TerrainData.m_DetailDatabase) sidecar: prototypes,
+    // sparse painted placement patches and waving-grass parameters.
+    [Serializable]
+    private class DetailPayload
+    {
+        public DetailProto[] prototypes;
+        public PatchPayload patches;
+        public WavingPayload waving;
+    }
+    [Serializable]
+    private class DetailProto
+    {
+        public string name;
+        public string mesh;
+        public string[] materials;
+        public string texture;
+        public float min_width = 1f;
+        public float max_width = 1f;
+        public float min_height = 1f;
+        public float max_height = 1f;
+        public float noise_spread;
+        public float bend_factor;
+        public float lightmap_factor = 1f;
+        public float[] healthy_color;
+        public float[] dry_color;
+        public int render_mode;
+        public bool use_prototype_mesh;
+    }
+    [Serializable] private class PatchPayload { public int count; public int samples; public PatchEntry[] entries; }
+    [Serializable] private class PatchEntry { public int index; public int[] layers; public int[] counts; }
+    [Serializable] private class WavingPayload { public float amount; public float speed; public float strength; public float[] tint; }
 
     [Serializable] private class UV1Payload { public int channel; public int count; public float[] uv; }
 
@@ -529,7 +725,8 @@ public static class RecRoomSceneBuilder
         public int type;            // 4=Transform, 1=GameObject, 23/137=renderer,
                                     // 95=Animator(muscle idx), 114=MonoBehaviour
         public int attr_index;      // Transform attr (1 pos, 2 rot, 3 scale, 4 euler) or muscle idx
-        public string attr_name;    // resolved property name (m_IsActive, _TintColor, ...)
+        public string attr_name;    // resolved property name (m_IsActive, _TintColor.r, mouthSprite, ...)
+        public string script_class; // type-114 only: originating MonoScript (from IL2CPP metadata)
         public long attr_crc;
         public long path_hash;      // CRC32 of the binding path (0 = root)
         public string path;         // resolved path relative to the Animator
@@ -1309,12 +1506,18 @@ public static class RecRoomSceneBuilder
             if (go.GetComponent<LightProbeGroup>() == null) go.AddComponent<LightProbeGroup>();
         }
 
+        // uGUI (Image/Text/Button/...) — rebuilt from the source-derived
+        // field layouts the exporter parsed out of the stripped MonoBehaviours.
+        ApplyUi(go, o, gos, scriptSummary, log);
+
         if (o.scripts != null)
         {
             foreach (string s in o.scripts)
             {
                 if (string.IsNullOrEmpty(s)) continue;
-                if (s.StartsWith("UnityEngine.UI.")) continue;   // rebuilt by hand with world UI
+                // rebuilt by ApplyUi above (counted there); EventSystem* and
+                // StandaloneInputModule stay log-only — VRChat owns input.
+                if (s.StartsWith("UnityEngine.UI.")) continue;
                 if (s == "Camera" || s == "AudioListener") continue;
                 scriptSummary[s] = scriptSummary.ContainsKey(s) ? scriptSummary[s] + 1 : 1;
             }
@@ -1324,6 +1527,368 @@ public static class RecRoomSceneBuilder
             foreach (ExtraF e in o.extra)
             {
                 log.Append("  ! ignored duplicate component of unhandled type: ").AppendLine(e.type);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ uGUI --
+
+    private static readonly Dictionary<string, Sprite> uiSpriteCache = new Dictionary<string, Sprite>();
+
+    private static Color UiColor(float[] a, Color def)
+    {
+        if (a == null || a.Length < 4) return def;
+        return new Color(a[0], a[1], a[2], a[3]);
+    }
+
+    private static Vector2 UiVec2(float[] a, Vector2 def)
+    {
+        if (a == null || a.Length < 2) return def;
+        return new Vector2(a[0], a[1]);
+    }
+
+    private static Rect UiRect4(float[] a, Rect def)
+    {
+        if (a == null || a.Length < 4) return def;
+        return new Rect(a[0], a[1], a[2], a[3]);
+    }
+
+    private static RectTransform UiTarget(GameObject[] gos, int idx)
+    {
+        if (idx < 0 || idx >= gos.Length || gos[idx] == null) return null;
+        return gos[idx].transform as RectTransform;
+    }
+
+    /// <summary>Rebuild a Sprite (texture + atlas rect/pivot/ppu/border) once
+    /// per unique signature; sprites are created on demand and cached.</summary>
+    private static Sprite UiSprite(SprC s)
+    {
+        if (s == null || string.IsNullOrEmpty(s.texture)) return null;
+        string key = s.texture + "#" + (s.rect != null && s.rect.Length == 4
+            ? s.rect[0] + "," + s.rect[1] + "," + s.rect[2] + "," + s.rect[3] : "")
+            + "#" + s.ppu;
+        Sprite sp;
+        if (uiSpriteCache.TryGetValue(key, out sp)) return sp;
+        Texture2D tex = FindTexture(s.texture);
+        if (tex == null)
+        {
+            Debug.LogWarning("[RecRoom] UI sprite texture not imported: " + s.texture);
+            return null;
+        }
+        Rect rect = UiRect4(s.rect, new Rect(0, 0, tex.width, tex.height));
+        Vector2 pivot = UiVec2(s.pivot, new Vector2(0.5f, 0.5f));
+        Vector4 border = Vector4.zero;
+        if (s.border != null && s.border.Length == 4)
+            border = new Vector4(s.border[0], s.border[1], s.border[2], s.border[3]);
+        sp = Sprite.Create(tex, rect, pivot, s.ppu <= 0 ? 100f : s.ppu, 0,
+                           SpriteMeshType.FullRect, border);
+        sp.name = s.texture + "_ui";
+        uiSpriteCache[key] = sp;
+        return sp;
+    }
+
+    private static void UiEvent(UeC ev, string where, GameObject[] gos,
+        Dictionary<string, int> scriptSummary, System.Text.StringBuilder log)
+    {
+        if (ev == null || ev.calls == null) return;
+        foreach (CallC c in ev.calls)
+        {
+            if (c == null || string.IsNullOrEmpty(c.method)) continue;
+            string tgt = (c.target >= 0 && c.target < gos.Length && gos[c.target] != null)
+                ? gos[c.target].name : "?";
+            log.Append("  uGUI event: ").Append(where).Append(" -> ")
+                .Append(tgt).Append(".").Append(c.method)
+                .AppendLine(" (not rebound — port via Udon)");
+            scriptSummary["uGUI listeners (port via Udon)"] =
+                scriptSummary.ContainsKey("uGUI listeners (port via Udon)")
+                    ? scriptSummary["uGUI listeners (port via Udon)"] + 1 : 1;
+        }
+    }
+
+    private static void ApplyGraphic(Graphic g, UiC u, GameObject[] gos,
+        Dictionary<string, int> scriptSummary, System.Text.StringBuilder log)
+    {
+        if (!string.IsNullOrEmpty(u.material))
+        {
+            Material mat = FindAsset<Material>(u.material, "t:Material");
+            if (mat != null) g.material = mat;
+            else log.Append("  uGUI material not imported: ").AppendLine(u.material);
+        }
+        g.color = UiColor(u.color, Color.white);
+        g.raycastTarget = u.raycast_target;
+        UiEvent(u.on_cull, g.GetType().Name + " onCullStateChanged", gos, scriptSummary, log);
+    }
+
+    private static void ApplySelectable(Selectable s, UiC u, GameObject[] gos)
+    {
+        s.interactable = u.interactable;
+        s.transition = (Selectable.Transition)u.transition;
+        if (u.colors != null && u.colors.Length >= 18)
+        {
+            ColorBlock cb = s.colors;
+            cb.normalColor = new Color(u.colors[0], u.colors[1], u.colors[2], u.colors[3]);
+            cb.highlightedColor = new Color(u.colors[4], u.colors[5], u.colors[6], u.colors[7]);
+            cb.pressedColor = new Color(u.colors[8], u.colors[9], u.colors[10], u.colors[11]);
+            cb.disabledColor = new Color(u.colors[12], u.colors[13], u.colors[14], u.colors[15]);
+            cb.colorMultiplier = u.colors[16];
+            cb.fadeDuration = u.colors[17];
+            s.colors = cb;
+        }
+        if (u.sprite_state != null && u.sprite_state.Length >= 3)
+        {
+            SpriteState ss = s.spriteState;
+            ss.highlightedSprite = UiSprite(u.sprite_state[0]);
+            ss.pressedSprite = UiSprite(u.sprite_state[1]);
+            ss.disabledSprite = UiSprite(u.sprite_state[2]);
+            s.spriteState = ss;
+        }
+        if (u.navigation != null)
+        {
+            Navigation nav = s.navigation;
+            nav.mode = (Navigation.Mode)u.navigation.mode;
+            int[] sel = u.navigation.select;
+            if (sel != null && sel.Length >= 4)
+            {
+                nav.selectOnUp = UiTarget(gos, sel[0]);
+                nav.selectOnDown = UiTarget(gos, sel[1]);
+                nav.selectOnLeft = UiTarget(gos, sel[2]);
+                nav.selectOnRight = UiTarget(gos, sel[3]);
+            }
+            s.navigation = nav;
+        }
+        if (u.target_graphic >= 0 && u.target_graphic < gos.Length && gos[u.target_graphic] != null)
+        {
+            Graphic tg = gos[u.target_graphic].GetComponent<Graphic>();
+            if (tg != null) s.targetGraphic = tg;
+        }
+    }
+
+    private static void ApplyLayoutGroup(LayoutGroup g, UiC u)
+    {
+        if (u.padding != null && u.padding.Length >= 4)
+            g.padding = new RectOffset(u.padding[0], u.padding[1], u.padding[2], u.padding[3]);
+        g.childAlignment = (TextAnchor)u.child_alignment;
+    }
+
+    private static void ApplyUi(GameObject go, ObjData o, GameObject[] gos,
+        Dictionary<string, int> scriptSummary, System.Text.StringBuilder log)
+    {
+        if (o.ui == null) return;
+        foreach (UiC u in o.ui)
+        {
+            if (u == null || string.IsNullOrEmpty(u.type)) continue;
+            string skey = "UnityEngine.UI." + u.type;
+            scriptSummary[skey] = scriptSummary.ContainsKey(skey) ? scriptSummary[skey] + 1 : 1;
+            switch (u.type)
+            {
+                case "Image":
+                {
+                    Image c = go.GetComponent<Image>();
+                    if (c == null) c = go.AddComponent<Image>();
+                    ApplyGraphic(c, u, gos, scriptSummary, log);
+                    Sprite sp = UiSprite(u.sprite);
+                    if (sp != null) c.sprite = sp;
+                    c.type = (Image.Type)u.image_type;
+                    c.preserveAspect = u.preserve_aspect;
+                    c.fillCenter = u.fill_center;
+                    c.fillMethod = (Image.FillMethod)u.fill_method;
+                    c.fillAmount = u.fill_amount;
+                    c.fillClockwise = u.fill_clockwise;
+                    c.fillOrigin = u.fill_origin;
+                    break;
+                }
+                case "Text":
+                {
+                    Text c = go.GetComponent<Text>();
+                    if (c == null) c = go.AddComponent<Text>();
+                    ApplyGraphic(c, u, gos, scriptSummary, log);
+                    c.text = u.text ?? "";
+                    c.fontSize = u.font_size;
+                    c.fontStyle = (FontStyle)u.font_style;
+                    c.alignment = (TextAnchor)u.alignment;
+                    c.richText = u.rich_text;
+                    c.horizontalOverflow = (HorizontalWrapMode)u.horizontal_overflow;
+                    c.verticalOverflow = (VerticalWrapMode)u.vertical_overflow;
+                    c.lineSpacing = u.line_spacing;
+                    c.alignByGeometry = u.align_by_geometry;
+                    c.resizeTextForBestFit = u.best_fit;
+                    c.resizeTextMinSize = u.min_size;
+                    c.resizeTextMaxSize = u.max_size;
+                    if (!string.IsNullOrEmpty(u.font))
+                    {
+                        Font f = FindAsset<Font>(u.font, "t:Font");
+                        if (f != null) c.font = f;
+                        else log.Append("  uGUI font not imported: ").AppendLine(u.font);
+                    }
+                    if (c.font == null)
+                        c.font = Resources.GetBuiltinResource<Font>("Arial.ttf");
+                    break;
+                }
+                case "RawImage":
+                {
+                    RawImage c = go.GetComponent<RawImage>();
+                    if (c == null) c = go.AddComponent<RawImage>();
+                    ApplyGraphic(c, u, gos, scriptSummary, log);
+                    if (!string.IsNullOrEmpty(u.texture))
+                    {
+                        Texture2D t = FindTexture(u.texture);
+                        if (t != null) c.texture = t;
+                        else log.Append("  uGUI raw texture not imported: ").AppendLine(u.texture);
+                    }
+                    c.uvRect = UiRect4(u.uv_rect, new Rect(0, 0, 1, 1));
+                    break;
+                }
+                case "Button":
+                {
+                    Button c = go.GetComponent<Button>();
+                    if (c == null) c = go.AddComponent<Button>();
+                    ApplySelectable(c, u, gos);
+                    UiEvent(u.on_click, "Button " + go.name + ".onClick", gos, scriptSummary, log);
+                    break;
+                }
+                case "Slider":
+                {
+                    Slider c = go.GetComponent<Slider>();
+                    if (c == null) c = go.AddComponent<Slider>();
+                    ApplySelectable(c, u, gos);
+                    c.fillRect = UiTarget(gos, u.fill_rect);
+                    c.handleRect = UiTarget(gos, u.handle_rect);
+                    c.direction = (Slider.Direction)u.direction;
+                    c.minValue = u.min_value;
+                    c.maxValue = u.max_value;
+                    c.wholeNumbers = u.whole_numbers;
+                    c.value = u.value;
+                    UiEvent(u.on_value_changed, "Slider " + go.name + ".onValueChanged",
+                            gos, scriptSummary, log);
+                    break;
+                }
+                case "InputField":
+                {
+                    InputField c = go.GetComponent<InputField>();
+                    if (c == null) c = go.AddComponent<InputField>();
+                    ApplySelectable(c, u, gos);
+                    if (u.text_component >= 0 && u.text_component < gos.Length && gos[u.text_component] != null)
+                    {
+                        Text t = gos[u.text_component].GetComponent<Text>();
+                        if (t != null) c.textComponent = t;
+                    }
+                    if (u.placeholder >= 0 && u.placeholder < gos.Length && gos[u.placeholder] != null)
+                    {
+                        Graphic pg = gos[u.placeholder].GetComponent<Graphic>();
+                        if (pg != null) c.placeholder = pg;
+                    }
+                    c.contentType = (InputField.ContentType)u.content_type;
+                    c.inputType = (InputField.InputType)u.input_type;
+                    c.asteriskChar = (char)u.asterisk_char;
+                    c.keyboardType = (TouchScreenKeyboardType)u.keyboard_type;
+                    c.lineType = (InputField.LineType)u.line_type;
+                    c.hideMobileInput = u.hide_mobile_input;
+                    c.characterValidation = (InputField.CharacterValidation)u.character_validation;
+                    c.characterLimit = u.character_limit;
+                    c.text = u.text ?? "";
+                    c.caretColor = UiColor(u.caret_color, Color.black);
+                    c.customCaretColor = u.custom_caret_color;
+                    c.selectionColor = UiColor(u.selection_color, Color.clear);
+                    c.caretBlinkRate = u.caret_blink_rate;
+                    c.caretWidth = u.caret_width;
+                    c.readOnly = u.read_only;
+                    UiEvent(u.on_end_edit, "InputField " + go.name + ".onEndEdit",
+                            gos, scriptSummary, log);
+                    UiEvent(u.on_value_changed, "InputField " + go.name + ".onValueChanged",
+                            gos, scriptSummary, log);
+                    break;
+                }
+                case "Outline":
+                {
+                    Outline c = go.GetComponent<Outline>();
+                    if (c == null) c = go.AddComponent<Outline>();
+                    c.effectColor = UiColor(u.effect_color, new Color(0, 0, 0, 0.5f));
+                    c.effectDistance = UiVec2(u.effect_distance, new Vector2(1, -1));
+                    c.useGraphicAlpha = u.use_graphic_alpha;
+                    break;
+                }
+                case "Shadow":
+                {
+                    Shadow c = go.GetComponent<Shadow>();
+                    if (c == null) c = go.AddComponent<Shadow>();
+                    c.effectColor = UiColor(u.effect_color, new Color(0, 0, 0, 0.5f));
+                    c.effectDistance = UiVec2(u.effect_distance, new Vector2(1, -1));
+                    c.useGraphicAlpha = u.use_graphic_alpha;
+                    break;
+                }
+                case "Mask":
+                {
+                    Mask c = go.GetComponent<Mask>();
+                    if (c == null) c = go.AddComponent<Mask>();
+                    c.showMaskGraphic = u.show_mask_graphic;
+                    break;
+                }
+                case "CanvasScaler":
+                {
+                    CanvasScaler c = go.GetComponent<CanvasScaler>();
+                    if (c == null) c = go.AddComponent<CanvasScaler>();
+                    c.uiScaleMode = (CanvasScaler.ScaleMode)u.scale_mode;
+                    c.referencePixelsPerUnit = u.reference_pixels_per_unit;
+                    c.scaleFactor = u.scale_factor;
+                    c.referenceResolution = UiVec2(u.reference_resolution, new Vector2(800, 600));
+                    c.screenMatchMode = (CanvasScaler.ScreenMatchMode)u.screen_match_mode;
+                    c.matchWidthOrHeight = u.match_width_or_height;
+                    c.physicalUnit = (CanvasScaler.Unit)u.physical_unit;
+                    c.fallbackScreenDPI = u.fallback_screen_dpi;
+                    c.defaultSpriteDPI = u.default_sprite_dpi;
+                    c.dynamicPixelsPerUnit = u.dynamic_pixels_per_unit;
+                    break;
+                }
+                case "GraphicRaycaster":
+                {
+                    GraphicRaycaster c = go.GetComponent<GraphicRaycaster>();
+                    if (c == null) c = go.AddComponent<GraphicRaycaster>();
+                    c.ignoreReversedGraphics = u.ignore_reversed_graphics;
+                    c.blockingObjects = (GraphicRaycaster.BlockingObjects)u.blocking_objects;
+                    c.blockingMask = u.blocking_mask;
+                    break;
+                }
+                case "LayoutElement":
+                {
+                    LayoutElement c = go.GetComponent<LayoutElement>();
+                    if (c == null) c = go.AddComponent<LayoutElement>();
+                    c.ignoreLayout = u.ignore_layout;
+                    c.minWidth = u.min_width;
+                    c.minHeight = u.min_height;
+                    c.preferredWidth = u.preferred_width;
+                    c.preferredHeight = u.preferred_height;
+                    c.flexibleWidth = u.flexible_width;
+                    c.flexibleHeight = u.flexible_height;
+                    c.layoutPriority = u.layout_priority;
+                    break;
+                }
+                case "HorizontalLayoutGroup":
+                {
+                    HorizontalLayoutGroup c = go.GetComponent<HorizontalLayoutGroup>();
+                    if (c == null) c = go.AddComponent<HorizontalLayoutGroup>();
+                    ApplyLayoutGroup(c, u);
+                    c.spacing = u.spacing;
+                    c.childForceExpandWidth = u.child_force_expand_width;
+                    c.childForceExpandHeight = u.child_force_expand_height;
+                    c.childControlWidth = u.child_control_width;
+                    c.childControlHeight = u.child_control_height;
+                    break;
+                }
+                case "VerticalLayoutGroup":
+                {
+                    VerticalLayoutGroup c = go.GetComponent<VerticalLayoutGroup>();
+                    if (c == null) c = go.AddComponent<VerticalLayoutGroup>();
+                    ApplyLayoutGroup(c, u);
+                    c.spacing = u.spacing;
+                    c.childForceExpandWidth = u.child_force_expand_width;
+                    c.childForceExpandHeight = u.child_force_expand_height;
+                    c.childControlWidth = u.child_control_width;
+                    c.childControlHeight = u.child_control_height;
+                    break;
+                }
+                default:
+                    log.Append("  ! uGUI component not imported: ").AppendLine(u.type);
+                    break;
             }
         }
     }
@@ -1936,7 +2501,10 @@ public static class RecRoomSceneBuilder
                 return false;
 
             case 114: // MonoBehaviour script field — no script type to bind to
-                reason = "MonoBehaviour script curve (original scripts absent)";
+                reason = "MonoBehaviour script curve"
+                       + (string.IsNullOrEmpty(c.attr_name) ? "" : " " + c.attr_name)
+                       + (string.IsNullOrEmpty(c.script_class) ? "" : " (" + c.script_class + ")")
+                       + " — original scripts absent; see docs/SCRIPT_ABLATION.md";
                 return false;
 
             default:
@@ -2381,6 +2949,16 @@ public static class RecRoomSceneBuilder
             }
         }
 
+        // Grass/detail prototypes, painted placement and waving params.
+        try
+        {
+            ApplyDetail(td, tp, log);
+        }
+        catch (Exception e)
+        {
+            log.Append("  ! detail apply failed: ").AppendLine(e.Message);
+        }
+
         if (fresh)
         {
             string folder = "Assets/ImportedTerrain";
@@ -2399,6 +2977,160 @@ public static class RecRoomSceneBuilder
             }
         }
         return td;
+    }
+
+    /// <summary>
+    /// Apply terrain grass: detail prototypes (mesh-based Rec Room grass),
+    /// the sparse painted placement patches (count grids per patch) and the
+    /// waving-grass parameters from the terrains/*.json sidecar.
+    /// </summary>
+    private static void ApplyDetail(TerrainData td, TerrainPayload tp, System.Text.StringBuilder log)
+    {
+        DetailPayload det = tp.detail;
+        if (det == null) return;
+
+        if (det.waving != null)
+        {
+            td.wavingGrassAmount = det.waving.amount;
+            td.wavingGrassSpeed = det.waving.speed;
+            td.wavingGrassStrength = det.waving.strength;
+            if (det.waving.tint != null && det.waving.tint.Length >= 4)
+            {
+                td.wavingGrassTint = new Color(det.waving.tint[0], det.waving.tint[1],
+                                               det.waving.tint[2], det.waving.tint[3]);
+            }
+        }
+
+        if (det.prototypes == null || det.prototypes.Length == 0) return;
+
+        var dps = new DetailPrototype[det.prototypes.Length];
+        for (int i = 0; i < det.prototypes.Length; i++)
+        {
+            DetailProto p = det.prototypes[i];
+            var dp = new DetailPrototype();
+            GameObject protoGo = EnsurePrototypePrefab(p, log);
+            if (protoGo != null) dp.prototype = protoGo;
+            dp.minWidth = p.min_width;
+            dp.maxWidth = p.max_width;
+            dp.minHeight = p.min_height;
+            dp.maxHeight = p.max_height;
+            dp.noiseSpread = p.noise_spread;
+            dp.bendFactor = p.bend_factor;
+            dp.lightmapFactor = p.lightmap_factor;
+            if (p.healthy_color != null && p.healthy_color.Length >= 4)
+                dp.healthyColor = new Color(p.healthy_color[0], p.healthy_color[1],
+                                            p.healthy_color[2], p.healthy_color[3]);
+            if (p.dry_color != null && p.dry_color.Length >= 4)
+                dp.dryColor = new Color(p.dry_color[0], p.dry_color[1],
+                                        p.dry_color[2], p.dry_color[3]);
+            dp.renderMode = (DetailRenderMode)p.render_mode;
+            dp.usePrototypeMesh = p.use_prototype_mesh;
+            dps[i] = dp;
+        }
+        td.detailPrototypes = dps;
+
+        PatchPayload pp = det.patches;
+        if (pp == null || pp.entries == null || pp.entries.Length == 0) return;
+        if (pp.count <= 0 || pp.samples <= 0) return;
+        try
+        {
+            int pc = pp.count, ps = pp.samples;
+            int res = pc * ps;
+            int nLayers = det.prototypes.Length;
+            int per = ps * ps;
+            var grids = new int[nLayers][,];
+            for (int l = 0; l < nLayers; l++) grids[l] = new int[res, res];
+
+            foreach (PatchEntry e in pp.entries)
+            {
+                if (e.counts == null || e.layers == null || e.counts.Length == 0) continue;
+                int px = e.index % pc;
+                int py = e.index / pc;
+                for (int s = 0; s < e.counts.Length; s++)
+                {
+                    int ordinal = s / per;                 // block index within the patch
+                    if (ordinal >= e.layers.Length) continue;
+                    int layerId = e.layers[ordinal];       // actual detail layer id
+                    if (layerId < 0 || layerId >= nLayers) continue;
+                    int j = s % per;
+                    int x = px * ps + (j % ps);
+                    int y = py * ps + (j / ps);
+                    if (x < res && y < res) grids[layerId][y, x] = e.counts[s];
+                }
+            }
+
+            td.detailResolution = res;
+            td.detailResolutionPerPatch = ps;
+            for (int l = 0; l < nLayers; l++)
+            {
+                bool any = false;
+                int[,] g = grids[l];
+                for (int y = 0; y < res && !any; y++)
+                    for (int x = 0; x < res; x++)
+                        if (g[y, x] != 0) { any = true; break; }
+                if (any) td.SetDetailLayer(0, 0, l, g);
+            }
+        }
+        catch (Exception e)
+        {
+            log.Append("  ! detail layers failed: ").AppendLine(e.Message);
+        }
+    }
+
+    /// <summary>
+    /// Create (once) a prefab asset for a mesh-based detail prototype from the
+    /// exported grass meshes under Assets/ImportedMeshes.
+    /// </summary>
+    private static GameObject EnsurePrototypePrefab(DetailProto p, System.Text.StringBuilder log)
+    {
+        if (string.IsNullOrEmpty(p.mesh)) return null;
+        BuildCaches();
+        string folder = "Assets/ImportedTerrain/Prototypes";
+        if (!AssetDatabase.IsValidFolder(folder))
+        {
+            AssetDatabase.CreateFolder("Assets/ImportedTerrain", "Prototypes");
+        }
+        string goName = string.IsNullOrEmpty(p.name) ? p.mesh : p.name;
+        string path = folder + "/" + Sanitize(goName) + ".prefab";
+        GameObject existing = AssetDatabase.LoadAssetAtPath<GameObject>(path);
+        if (existing != null) return existing;
+
+        Mesh mesh = FindMesh(p.mesh);
+        if (mesh == null)
+        {
+            log.Append("  ! detail prototype mesh missing: ").AppendLine(p.mesh);
+            return null;
+        }
+
+        GameObject go = new GameObject(goName);
+        go.AddComponent<MeshFilter>().sharedMesh = mesh;
+        MeshRenderer r = go.AddComponent<MeshRenderer>();
+        var me = new MatEntry
+        {
+            material = (p.materials != null && p.materials.Length > 0) ? p.materials[0] : null,
+            texture = p.texture
+        };
+        Material mat = FindMaterial(me);
+        if (mat != null)
+        {
+            if (string.IsNullOrEmpty(AssetDatabase.GetAssetPath(mat)))
+            {
+                string mp = folder + "/" + Sanitize(mat.name) + ".mat";
+                if (AssetDatabase.LoadAssetAtPath<Material>(mp) == null)
+                {
+                    AssetDatabase.CreateAsset(mat, mp);
+                }
+                else
+                {
+                    mat = AssetDatabase.LoadAssetAtPath<Material>(mp);
+                }
+            }
+            r.sharedMaterial = mat;
+        }
+
+        GameObject prefab = PrefabUtility.SaveAsPrefabAsset(go, path);
+        UnityEngine.Object.DestroyImmediate(go);
+        return prefab != null ? prefab : AssetDatabase.LoadAssetAtPath<GameObject>(path);
     }
 
     /// <summary>Load a texture with isReadable enabled (needed for alphamaps).</summary>

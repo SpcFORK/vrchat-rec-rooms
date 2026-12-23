@@ -5,6 +5,12 @@ conflate them. This document ablates (breaks down feature-by-feature) **Udon** a
 records where each one actually executes in this repo, and captures the online sources behind it.
 Verified against the current VRChat Worlds SDK generation (3.10.x / 3.11.0-beta) on 2026-12-21.
 
+**Companion document:** [`SCRIPT_ABLATION.md`](SCRIPT_ABLATION.md) applies this
+Mono-vs-Udon framing to the *actual* inventory of the archived build — all 231
+scripts / 15,808 component instances across the 21 exported scenes, with a
+verdict per group (survives as Unity data / VRChat SDK equivalent / Udon port /
+drop).
+
 ---
 
 ## 1. The three runtimes
